@@ -30,13 +30,14 @@ class MyAgent(Agent):
     def __init__(self, data_dir: Path) -> None:
         # Runs before anything touches the server: load the exploration data from
         # `data_dir`, build your index, warm up your model. A crash here costs no attempt.
-        self.data_dir = data_dir
+         self.frames, self.trajectories = load_frames(data_dir)
 
     def setup(self, info: SessionInfo) -> None:
         # Once per session, with the goal views in `info.targets`. Keep it cheap: the
         # session clock is already running. Called twice per run (once with random frames
         # as a pre-flight check), so derive from `info` rather than caching across calls.
         self.targets = info.targets
+        self.goal = info.targets[0] 
 
     def act(self, obs: Observation) -> Action | tuple[Action, int]:
         # Every step. Return one of:
@@ -44,7 +45,9 @@ class MyAgent(Agent):
         #   (Action.FORWARD, 4)   hold it for 4 ticks in one round trip
         #   Action.CHECKIN        "I am at the goal": scores the run and ends it
         #   Action.QUIT           give up, unscored
-        raise NotImplementedError("decide what to do with obs.image")
+        if self.arrived(obs.image):  # yours: does this frame match the goal?
+            return Action.CHECKIN
+        return Action.FORWARD, 4  # hold it four ticks: one round trip
 
     def finish(self, result: Result | None) -> None:
         # After the session ended. `result` is None if you quit or ran out of steps.
