@@ -42,8 +42,8 @@ OFF_ROUTE_M = 0.10  # re-plan when this far from the route segment being followe
 BLOCKED_M = 0.01  # a forward command that moved less than this was blocked
 DOCK_ROUTE_M = 0.6  # remaining route length at which docking takes over
 GOAL_CLUSTER_M = 0.25  # goal estimates this close together are one place
-DOCK_SCAN_GATE_M = 0.35  # docking scans farther than this from the map's goal are ignored
-DOCK_SCAN_GATE_DEG = 30.0  # ... or whose goal heading differs from the map's by more
+DOCK_SCAN_GATE_M = 0.2  # docking scans farther than this from the map's goal are ignored
+DOCK_SCAN_GATE_DEG = 15.0  # ... or whose goal heading differs from the map's by more
 DOCK_STALL_M = 0.03  # a docking scan this unchanged after a move chases a phantom ...
 DOCK_STALL_MOVE_M = 0.1  # ... when the move was at least this long
 DOCK_STRICT_GATE_M = 0.15  # the gate after such a stall
@@ -204,7 +204,9 @@ class FloorAgent(VGGTAgent):
                 f"cycle {self.cycles}: at {np.round(self.here, 3)} ({self.mode}) "
                 f"route {remaining:.2f} m, {len(self.route)} waypoints"
             )
-        if self.mode == "docking" or remaining < DOCK_ROUTE_M:
+        # Docking drives straight at the goal, so it takes over only on the route's last
+        # straight leg: cutting fa948's last corner spun the robot 55 degrees unseen.
+        if self.mode == "docking" or (remaining < DOCK_ROUTE_M and len(self.route) <= 1):
             command = self._dock(obs.image, goal_here)
             if command is not None:
                 # Tracked on the floor to the end, in CHUNK_TICKS pieces (``_send``): dead
@@ -244,9 +246,11 @@ class FloorAgent(VGGTAgent):
         # Gated against the goal as placed, not as earlier scans moved it: accepted scans
         # walked fa948's goal 33 degrees off, one 27 degree step at a time.
         placed = se2_between(self.here, self.placed_goal)
-        if np.hypot(*(rel[:2] - placed[:2])) > self.dock_gate:
-            return None
-        if abs(wrap(rel[2] - placed[2])) > math.radians(DOCK_SCAN_GATE_DEG):
+        off_m = float(np.hypot(*(rel[:2] - placed[:2])))
+        off_deg = abs(math.degrees(wrap(rel[2] - placed[2])))
+        if off_m > self.dock_gate or off_deg > DOCK_SCAN_GATE_DEG:
+            if self.verbose:
+                print(f" docking scan (fit {measured[1]:.2f}) {off_m:.2f} m {off_deg:.0f} deg off")
             return None
         if measured[1] >= DOCK_FIT:
             # The map's goal follows the accepted measurement, so later decisions made on the

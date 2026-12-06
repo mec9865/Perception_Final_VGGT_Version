@@ -205,12 +205,14 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   cycles (up to 200 ticks on fa948). It drives instead. Straying 0.1 m off the leg
   re-plans. A forward command whose image did not change counts as no motion. If the
   tracker saw no motion, the robot backs up and re-plans.
-- **Docking.** Within 0.6 m of route, the VGGT agent's `_dock` measures the goal directly with
-  the target views' 360 degree wall scan. The floor tracker keeps running: docking commands
+- **Docking.** Within 0.6 m of route, and only on the route's last straight leg (docking
+  drives straight at the goal: cutting fa948's last corner spun the robot about 55 degrees
+  unseen), the VGGT agent's `_dock` measures the goal directly with the target views' 360
+  degree wall scan. The floor tracker keeps running: docking commands
   are sent in pieces of at most 5 ticks (`_send`), because dead reckoning missed a wall
   clipped while reversing onto fa948's goal. The floor agent checks each scan against the
-  goal as setup placed it (`_measure_goal`): one more than 0.35 m or 30 degrees from it is
-  dropped (along a straight corridor the scan fits anywhere, and a robot following it backs
+  goal as setup placed it (`_measure_goal`): one more than 0.2 m or 15 degrees from it is
+  dropped (a 22 degree one misled a run; the placed goal has been within 4 degrees) (along a straight corridor the scan fits anywhere, and a robot following it backs
   away after a phantom). Gating against the goal as earlier scans moved it let fa948's goal
   walk 33 degrees, 27 at a time. A scan that does not change while the robot really moved
   0.1 m tightens that gate to 0.15 m. An accepted scan moves the map's goal, so the two
