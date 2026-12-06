@@ -91,7 +91,7 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
                   │ VGGTAgent's TopoMap (SALAD only, MAP_EDGES = False)          │    floor_nav_v*.npz
                   └──────────────────────────────────────────────────────────────┘
  target views ──► setup: VGGT goal anchors (exploration frames) ∘ their tracked poses
-                  → refined by FloorNav.locate_goal (floor fits scored by wall fit)
+                  → refined by FloorNav.locate_goal (floor fits scored by wall fit + look)
                   → goal in the spawn frame → A* on the lattice → chords at corners
  camera frame ──► act: floor_map.step against the mosaic, with the last command as prior
                   → turn / drive / arc toward the next waypoint (≤ 5 ticks per command)
@@ -183,9 +183,16 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
 - **Goal refinement.** `FloorNav.locate_goal` places the target views' floor on the mosaic
   (`floor_fits`: every wall-aligned position that fits, since the checkerboard repeats) and
   scores each by the share of the views' 360 degree wall scan within 4 cm of mapped walls.
-  `_refine_goal` takes the candidate within 0.5 m of VGGT's goal, unless another fits the
-  walls by 0.8 and beats it by 0.1; with no VGGT goal, the top one if it fits by 0.8. On
-  maze 7 the top candidate is 1.4 cm and 0.1 degree off (wall fit 0.89).
+  The 25 best are also scored by **look**: the exploration frames tracked within 0.35 m of
+  the candidate and facing within 30 degrees of each view's heading are compared with that
+  view (hue-saturation histogram of the coloured upper image, so the wall textures;
+  intersection, best frame per view, mean of the four). Candidates rank by wall fit + look.
+  `_refine_goal` takes the candidate within 0.5 m of VGGT's goal, unless the top one scores
+  1.25 and beats it by 0.1; with no VGGT goal, the top one if it scores 1.25. The true goal
+  scores 1.32-1.55 (local 7-9, both practice maps) and is first everywhere, 1 cm off; the
+  best wrong place scores 0.94-1.24 (maze 9's mirror image). Look is what fixed fa948e96c322:
+  its views look down long corridors, VGGT found one wrong anchor, and wall fit alone
+  (0.73) was not sure enough to overrule it. Scoring takes about 2 s.
 - **Corners as arcs.** `_cut_corners` replaces each corner of the route by a chord from A
   before it to B after it, up to 0.4 m each side, kept 0.15 m from the map's walls. A chord
   is driven as arc ticks (`FORWARD|LEFT`: 0.03 m and 0.06 rad in one tick), with in-place

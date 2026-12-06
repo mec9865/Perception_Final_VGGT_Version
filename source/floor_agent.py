@@ -47,9 +47,11 @@ DOCK_SCAN_GATE_DEG = 30.0  # ... or whose goal heading differs from the map's by
 DOCK_STALL_M = 0.03  # a docking scan this unchanged after a move chases a phantom ...
 DOCK_STALL_MOVE_M = 0.1  # ... when the move was at least this long
 DOCK_STRICT_GATE_M = 0.15  # the gate after such a stall
-GOAL_WALL_FIT = 0.5  # floor goal candidates fitting less of the target walls are dropped
-GOAL_WALL_SURE = 0.8  # a candidate fitting this much of the walls stands on its own  TUNE
-GOAL_WALL_MARGIN = 0.1  # ... and overrules VGGT's place only when this much better
+# Floor goal candidates are scored by wall fit + look (``FloorNav.locate_goal``): the true goal
+# scored 1.32-1.55 on local mazes 7-9 and both practice maps, the best wrong place 0.94-1.24.
+GOAL_SCORE_MIN = 0.8  # candidates scoring less are dropped
+GOAL_SCORE_SURE = 1.25  # a candidate scoring this much stands on its own  TUNE
+GOAL_SCORE_MARGIN = 0.1  # ... and overrules VGGT's place only when this much better
 GOAL_NEAR_VGGT_M = 0.5  # floor candidates this close to VGGT's goal refine it
 # Corners are cut by a chord driven as arc ticks (FORWARD|LEFT: 0.03 m and 0.06 rad in one
 # tick), so the turn overlaps the driving.
@@ -131,24 +133,27 @@ class FloorAgent(VGGTAgent):
     def _refine_goal(self, vggt_goal: np.ndarray | None) -> np.ndarray | None:
         """The goal from the target views' floor and wall scan against the floor map
         (``FloorNav.locate_goal``, centimetres when right), checked against VGGT's: the floor
-        fit nearest VGGT's goal, unless one elsewhere fits the walls clearly better."""
+        fit nearest VGGT's goal, unless one elsewhere scores clearly better on walls and
+        appearance (VGGT finds few anchors where the views look down long corridors)."""
         try:
             candidates = self.floor.locate_goal(self.targets)
         except (ValueError, IndexError, cv2.error):
             candidates = []  # the SDK's pre-flight setup passes junk frames
-        candidates = [c for c in candidates if c[1] >= GOAL_WALL_FIT]
+        scored = [(c[0], c[1] + c[3], c[1], c[3]) for c in candidates]
+        scored = [c for c in scored if c[1] >= GOAL_SCORE_MIN]
         if self.verbose:
-            shown = [(np.round(p, 2).tolist(), round(f, 2)) for p, f, _ in candidates[:5]]
-            print(f"floor goal candidates: {shown}")
-        if not candidates:
+            shown = [(np.round(c[0], 2).tolist(), *np.round(c[1:], 2).tolist()) for c in scored[:5]]
+            print(f"floor goal candidates (pose, score, wall, look): {shown}")
+        if not scored:
             return vggt_goal
-        top = candidates[0]
+        top = scored[0]
+        sure = top[1] >= GOAL_SCORE_SURE
         if vggt_goal is None:
-            return top[0] if top[1] >= GOAL_WALL_SURE else None
-        near = [c for c in candidates if np.hypot(*(c[0][:2] - vggt_goal[:2])) < GOAL_NEAR_VGGT_M]
-        if near and not (top[1] >= GOAL_WALL_SURE and top[1] > near[0][1] + GOAL_WALL_MARGIN):
+            return top[0] if sure else None
+        near = [c for c in scored if np.hypot(*(c[0][:2] - vggt_goal[:2])) < GOAL_NEAR_VGGT_M]
+        if near and not (sure and top[1] > near[0][1] + GOAL_SCORE_MARGIN):
             return near[0][0]
-        return top[0] if top[1] >= GOAL_WALL_SURE else vggt_goal
+        return top[0] if sure else vggt_goal
 
     def _largest_group(self, anchors: dict[int, tuple[float, np.ndarray]]) -> set[int]:
         """Goal anchors that agree on where the goal is in the spawn frame (within

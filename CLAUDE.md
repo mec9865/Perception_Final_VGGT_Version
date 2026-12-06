@@ -62,7 +62,7 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
 |---|---|
 | `source/floor_map.py` | model-free tracker: `wall_heading`, `floor_view`, `Mosaic`, `floor_agreement`, `wall_phase`, `tile_phase`, `motion_prior`, `_wall_evidence`, `step` (histogram filter), `estimate_frame_ticks`, `floor_fits` |
 | `source/grid_map.py` | `GridMap` on the 0.2 m lattice from tracked scans; A* in ticks + string pulling (`CLEARANCE`) |
-| `source/floor_nav.py` | `FloorNav.build`: track every trajectory, build the lattice map and mosaic, cache; `locate_goal`: goal candidates from the target views' floor and walls |
+| `source/floor_nav.py` | `FloorNav.build`: track every trajectory, build the lattice map and mosaic, cache; `locate_goal`: goal candidates from the target views' floor, walls and look (wall textures seen from there) |
 | `source/floor_agent.py` | `FloorAgent(VGGTAgent)`: goal into the spawn frame (VGGT anchors, `_refine_goal`), plan, corners as arc chords, live tracking, dock; VGGT map without edges (`MAP_EDGES`) |
 | `source/vggt_geometry.py` | VGGT wrapper and `reduce()`: planar poses re-solved with the true intrinsics (`refine_pose`), metric scale, floor-boundary `wall_distance`, overlap; SE(2) helpers |
 | `source/vggt_map.py` | `TopoMap`: nodes, VGGT odometry and shortcut edges, `line_of_sight`, tick-cost Dijkstra `plan()`; SALAD `Retriever` |
