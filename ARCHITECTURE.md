@@ -199,7 +199,10 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   turns either side. The turn then overlaps the driving, which is what brings maze 7's
   route from 1003 ticks to 727, under the oracle's 859.
 - **Driving.** Commands are at most 5 ticks, so the tracker's 0.2 m window covers them. The
-  robot turns when the bearing is off by more than 2 degrees. Straying 0.1 m off the leg
+  robot turns when the bearing is off by more than 2 degrees, but never just to undo its
+  last turn (no more ticks than it, the other way): near a waypoint a centimetre of tracking
+  jitter swings the bearing by several ticks, and the robot dithered in place for 70-100
+  cycles (up to 200 ticks on fa948). It drives instead. Straying 0.1 m off the leg
   re-plans. A forward command whose image did not change counts as no motion. If the
   tracker saw no motion, the robot backs up and re-plans.
 - **Docking.** Within 0.6 m of route, the VGGT agent's `_dock` measures the goal directly with
@@ -345,7 +348,7 @@ points), and writes a top-down plot of the route to `runs/<maze>.png`. `source/v
 measures VGGT's relative-pose, scale and line-of-sight accuracy on views rendered at known
 poses, which is how thresholds should be re-tuned.
 
-Results with commit `ec8482c` (goal by wall fit + look): local 41x41 mazes 7, 8 and 9 all
-10/10 (751/859, 1026/1240 and 887/1003 ticks against the oracle; 0.5-1.6 cm, 0.1-2.1
+Results with the goal by wall fit + look and no turn dithering: local 41x41 mazes 7, 8 and 9
+all 10/10 (689/859, 904/1240 and 757/1003 ticks against the oracle; 1.5-2.4 cm, 0.6-2.6
 degrees). Practice challenges: midterm `7334034f4eb3` 10/10 (0.04 m, 0 degrees, 737 steps)
 and 41x41 `fa948e96c322` 10/10 (0.02 m, 3 degrees, 691 steps), both SPL 1.00.

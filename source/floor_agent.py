@@ -351,8 +351,13 @@ class FloorAgent(VGGTAgent):
         distance = float(np.hypot(*d))
         if abs(math.degrees(bearing)) > TURN_FIRST_DEG:
             turn = min(_ticks(bearing, ANGULAR_PER_TICK), CHUNK_TICKS)
-            if turn:
-                return (Action.LEFT if bearing > 0 else Action.RIGHT), turn
+            side = Action.LEFT if bearing > 0 else Action.RIGHT
+            undo = Action.RIGHT if side == Action.LEFT else Action.LEFT
+            # Near a waypoint a centimetre of tracking jitter swings the bearing by several
+            # ticks: turns that undid the last one dithered for 70-100 cycles. Drive instead.
+            undoes = self.sent is not None and self.sent[0] == undo and turn <= self.sent[1]
+            if turn and not undoes:
+                return side, turn
         return Action.FORWARD, max(1, min(_ticks(distance, LINEAR_PER_TICK), CHUNK_TICKS))
 
     def _drive_chord(self) -> tuple[Action, int]:
