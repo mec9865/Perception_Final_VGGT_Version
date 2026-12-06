@@ -344,3 +344,8 @@ check-in scored, using the simulator's truth (distance, heading, ticks against t
 points), and writes a top-down plot of the route to `runs/<maze>.png`. `source/vggt_check.py`
 measures VGGT's relative-pose, scale and line-of-sight accuracy on views rendered at known
 poses, which is how thresholds should be re-tuned.
+
+Results with commit `ec8482c` (goal by wall fit + look): local 41x41 mazes 7, 8 and 9 all
+10/10 (751/859, 1026/1240 and 887/1003 ticks against the oracle; 0.5-1.6 cm, 0.1-2.1
+degrees). Practice challenges: midterm `7334034f4eb3` 10/10 (0.04 m, 0 degrees, 737 steps)
+and 41x41 `fa948e96c322` 10/10 (0.02 m, 3 degrees, 691 steps), both SPL 1.00.
