@@ -109,6 +109,7 @@ def _ticks(amount: float, per_tick: float) -> int:
 
 
 class VGGTAgent(Agent):
+    trust_map_goal = False  # check in on the map's goal once the look-around found no scan
     MAP_EDGES = True  # build the VGGT odometry and shortcut edges (the planner's graph)
 
     def __init__(
@@ -488,6 +489,14 @@ class VGGTAgent(Agent):
             self.looked += 1
             return Action.LEFT, LOOK_AROUND_TICKS
         command = self._drive_onto(goal, distance)
+        if (
+            command is None
+            and source == "map"
+            and self.trust_map_goal
+            and self.looked >= LOOK_AROUND_MAX
+            and abs(heading_error) < ARRIVE_DEG
+        ):
+            return Action.CHECKIN, 1  # tracked onto the map's goal; the scans add nothing
         if command is None:
             # Already where the goal is believed to be. Only a scan measurement may check in
             # (above); on the map's word alone, look again from another heading.

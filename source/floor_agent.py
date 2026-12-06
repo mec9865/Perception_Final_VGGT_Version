@@ -82,6 +82,7 @@ def fuse_goals(goals: list[np.ndarray]) -> np.ndarray | None:
 
 class FloorAgent(VGGTAgent):
     MAP_EDGES = False  # the VGGT map only recognises places; the floor map plans
+    trust_map_goal = True  # tracked to about 2 cm on the floor; the goal placed to about 1 cm
     max_steps: int | None = None  # ticks a session may use before checking in (None: no cap)
 
     def __init__(
@@ -112,6 +113,7 @@ class FloorAgent(VGGTAgent):
         self.dock_last: np.ndarray | None = None  # last docking scan's goal, robot frame
         self.dock_moved = 0.0  # metres commanded since that scan
         self.dock_gate = DOCK_SCAN_GATE_M
+        self.placed_goal: np.ndarray | None = None  # the goal as setup placed it
 
     # -- Agent
 
@@ -123,6 +125,7 @@ class FloorAgent(VGGTAgent):
             n = self.map.nodes[node]
             goals.append(se2_compose(self.floor.frame_pose(n.trajectory, n.index), goal_in_node))
         self.goal = self._refine_goal(fuse_goals(goals))
+        self.placed_goal = None if self.goal is None else self.goal.copy()
         self.track = fm.TrackState(mosaic=self.floor.mosaic.copy())
         if self.goal is not None:
             self._replan()
@@ -204,7 +207,8 @@ class FloorAgent(VGGTAgent):
         if self.mode == "docking" or remaining < DOCK_ROUTE_M:
             command = self._dock(obs.image, goal_here)
             if command is not None:
-                self.tracking = False  # docking commands are long; dead reckoning from here
+                # Tracked on the floor to the end, in CHUNK_TICKS pieces (``_send``): dead
+                # reckoning missed a wall clipped while reversing onto the goal (fa948).
                 return self._send(command, obs.image)
         self.mode = "driving"
         return self._send(self._drive_route(), obs.image)
@@ -237,9 +241,12 @@ class FloorAgent(VGGTAgent):
             self.dock_gate = DOCK_STRICT_GATE_M
         self.dock_last = rel.copy()
         self.dock_moved = 0.0
-        if np.hypot(*(rel[:2] - planned_goal[:2])) > self.dock_gate:
+        # Gated against the goal as placed, not as earlier scans moved it: accepted scans
+        # walked fa948's goal 33 degrees off, one 27 degree step at a time.
+        placed = se2_between(self.here, self.placed_goal)
+        if np.hypot(*(rel[:2] - placed[:2])) > self.dock_gate:
             return None
-        if abs(wrap(rel[2] - planned_goal[2])) > math.radians(DOCK_SCAN_GATE_DEG):
+        if abs(wrap(rel[2] - placed[2])) > math.radians(DOCK_SCAN_GATE_DEG):
             return None
         if measured[1] >= DOCK_FIT:
             # The map's goal follows the accepted measurement, so later decisions made on the
@@ -250,6 +257,10 @@ class FloorAgent(VGGTAgent):
     def _send(self, command, image: np.ndarray):
         if isinstance(command, Action):
             command = (command, 1)
+        action, ticks = command
+        if self.tracking and action != Action.CHECKIN and ticks > CHUNK_TICKS:
+            self.queue.insert(0, (action, ticks - CHUNK_TICKS))
+            command = (action, CHUNK_TICKS)
         self.sent = command
         self._remember(command, image)
         return command
