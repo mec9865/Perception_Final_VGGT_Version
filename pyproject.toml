@@ -18,7 +18,14 @@ package = false
 # the box, and a plain `uv sync` does not remove it again. The rl groups are opted into.
 default-groups = ["dev", "local"]
 # One torch at a time: rl-cpu and rl-cuda pick different builds of it.
-conflicts = [[{ group = "rl-cpu" }, { group = "rl-cuda" }]]
+conflicts = [
+  [{ group = "rl-cpu" }, { group = "rl-cuda" }],
+  [{ group = "rl-cpu" }, { group = "vggt" }],
+]
+# VGGT's own metadata pins numpy<2 and pulls in opencv-python (which would fight the kit's
+# opencv-python-headless over cv2). Both are fine to ignore: VGGT runs on numpy 2 and only
+# uses cv2 in its demo code.
+override-dependencies = ["numpy>=1.24", "opencv-python; sys_platform == 'never'"]
 
 # The SDK comes from the course site's own package index, not PyPI. To pick up a new
 # release:  uv lock --upgrade-package vis-nav-sdk && uv sync
@@ -46,7 +53,14 @@ vis-nav-sim = { index = "vis-nav" }
 torch = [
   { index = "pytorch-cpu", group = "rl-cpu" },
   { index = "pytorch-cu128", group = "rl-cuda", marker = "sys_platform != 'darwin'" },
+  { index = "pytorch-cu128", group = "vggt", marker = "sys_platform != 'darwin'" },
 ]
+torchvision = [
+  { index = "pytorch-cu128", group = "vggt", marker = "sys_platform != 'darwin'" },
+]
+# Pinned commit of https://github.com/facebookresearch/vggt (the model code; the weights
+# come from Hugging Face, facebook/VGGT-1B, on first use).
+vggt = { git = "https://github.com/facebookresearch/vggt", rev = "a288dd0f14786c93483e45524328726ab7b1b4ce" }
 
 # `uv sync` installs the core and the `local` group (the simulator in this process, for
 # --local). Reinforcement learning is opted into:
@@ -61,6 +75,18 @@ local = ["vis-nav-sim>=0.1.0"]
 rl = [{ include-group = "local" }, "gymnasium>=1.0", "skrl[torch]>=2.1"]
 rl-cpu = [{ include-group = "rl" }, "torch>=2.4"]
 rl-cuda = [{ include-group = "rl" }, "torch>=2.4"]
+# The VGGT agent (source/vggt_agent.py): the model, CUDA torch, and the local simulator.
+#   uv sync --group vggt
+vggt = [
+  { include-group = "local" },
+  "torch>=2.4",
+  "torchvision>=0.19",
+  "vggt",
+  "huggingface_hub>=0.23",
+  "safetensors>=0.4",
+  "einops>=0.7",
+  "scipy>=1.11",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

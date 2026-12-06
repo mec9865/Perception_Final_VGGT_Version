@@ -1,0 +1,432 @@
+"""
+The floor agent: plans on a metric map of the maze and follows the route by watching the
+floor, then docks on the goal like the VGGT agent.
+
+    uv run source/evaluate.py --seeds 7 --size 41 --agent floor    # headless, scored
+    uv run source/floor_agent.py --local 7 --size 41                # with the viewer
+
+Before the session (no clock): the VGGT agent's map (for placing the goal) and the floor map
+(``floor_nav.FloorNav``): every exploration frame tracked in the spawn frame from floor tiles
+and walls, the maze's 0.2 m lattice and the floor mosaic.
+
+``setup``: VGGT places the goal relative to exploration frames (``VGGTAgent._place_goal``);
+their tracked poses put it in the spawn frame. The route: A* on the lattice, straightened
+into any-angle segments, costed in ticks.
+
+``act``: the live frame goes through the same tracker as the exploration frames, against
+the exploration floor mosaic, with the last command as its motion prior; commands are at
+most ``CHUNK_TICKS`` long so the tracker's motion window covers them. Turn to the next
+waypoint, drive to it, next. Near the goal, dock as the VGGT agent does.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import cli
+import cv2
+import floor_map as fm
+import numpy as np
+from floor_nav import FloorNav
+from grid_map import _clear
+from vggt_agent import DOCK_FIT, VGGTAgent, load_models
+from vggt_geometry import VGGTGeometry, se2_between, se2_compose, wrap
+from vggt_map import ANGULAR_PER_TICK, LINEAR_PER_TICK, Retriever
+from vis_nav_sdk import Action, Observation, SessionInfo, run
+
+CHUNK_TICKS = 5  # longest command between tracked frames (the tracker's window is 0.2 m)
+WAYPOINT_M = 0.04  # a waypoint this close is reached
+TURN_FIRST_DEG = 2.0  # turn to face the waypoint when off by more than this (1 tick: 3.4)
+OFF_ROUTE_M = 0.10  # re-plan when this far from the route segment being followed
+BLOCKED_M = 0.01  # a forward command that moved less than this was blocked
+DOCK_ROUTE_M = 0.6  # remaining route length at which docking takes over
+GOAL_CLUSTER_M = 0.25  # goal estimates this close together are one place
+DOCK_SCAN_GATE_M = 0.35  # docking scans farther than this from the map's goal are ignored
+DOCK_SCAN_GATE_DEG = 30.0  # ... or whose goal heading differs from the map's by more
+DOCK_STALL_M = 0.03  # a docking scan this unchanged after a move chases a phantom ...
+DOCK_STALL_MOVE_M = 0.1  # ... when the move was at least this long
+DOCK_STRICT_GATE_M = 0.15  # the gate after such a stall
+GOAL_WALL_FIT = 0.5  # floor goal candidates fitting less of the target walls are dropped
+GOAL_WALL_SURE = 0.8  # a candidate fitting this much of the walls stands on its own  TUNE
+GOAL_WALL_MARGIN = 0.1  # ... and overrules VGGT's place only when this much better
+GOAL_NEAR_VGGT_M = 0.5  # floor candidates this close to VGGT's goal refine it
+# Corners are cut by a chord driven as arc ticks (FORWARD|LEFT: 0.03 m and 0.06 rad in one
+# tick), so the turn overlaps the driving.
+ARC_MIN_TURN = 0.2  # rad: smaller bends are driven as they are
+ARC_MAX_CUT = 0.4  # metres from the corner where a chord may start or end
+ARC_MIN_CUT = 0.06
+ARC_CLEARANCE = 0.15  # metres a chord keeps from the map's walls (robot: ~0.12 sides)
+
+
+def _ticks(amount: float, per_tick: float) -> int:
+    return int(round(abs(amount) / per_tick))
+
+
+def fuse_goals(goals: list[np.ndarray]) -> np.ndarray | None:
+    """The goal pose most estimates agree on: the largest group within ``GOAL_CLUSTER_M`` of
+    one estimate, averaged (circular mean for the heading). Earlier entries win ties."""
+    if not goals:
+        return None
+    arr = np.array(goals)
+    best: np.ndarray | None = None
+    for g in arr:
+        members = arr[np.hypot(*(arr[:, :2] - g[:2]).T) < GOAL_CLUSTER_M]
+        if best is None or len(members) > len(best):
+            best = members
+    yaw = math.atan2(np.sin(best[:, 2]).mean(), np.cos(best[:, 2]).mean())
+    return np.array([*best[:, :2].mean(axis=0), yaw])
+
+
+class FloorAgent(VGGTAgent):
+    MAP_EDGES = False  # the VGGT map only recognises places; the floor map plans
+    max_steps: int | None = None  # ticks a session may use before checking in (None: no cap)
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        cache_dir: Path = Path("cache"),
+        subsample: int = 0,
+        verbose: bool = False,
+        models: tuple[VGGTGeometry, Retriever] | None = None,
+    ) -> None:
+        super().__init__(
+            data_dir, cache_dir=cache_dir, subsample=subsample, verbose=verbose, models=models
+        )
+        self.floor = FloorNav.build(data_dir, cache_dir, verbose)
+        self._reset_floor()
+
+    def _reset_floor(self) -> None:
+        self.goal: np.ndarray | None = None  # spawn frame
+        # Waypoints still ahead (spawn frame), each with the turn of the corner a chord ending
+        # there cuts (0: a straight leg).
+        self.route: list[tuple[np.ndarray, float]] = []
+        self.leg_start = np.zeros(2)
+        self.track = fm.TrackState()
+        self.here = np.zeros(3)  # robot pose, spawn frame
+        self.sent: tuple[Action, int] | None = None  # command whose motion the frame shows
+        self.tracking = True
+        self.dock_last: np.ndarray | None = None  # last docking scan's goal, robot frame
+        self.dock_moved = 0.0  # metres commanded since that scan
+        self.dock_gate = DOCK_SCAN_GATE_M
+
+    # -- Agent
+
+    def setup(self, info: SessionInfo) -> None:
+        super().setup(info)
+        self._reset_floor()
+        goals = []
+        for node, goal_in_node in self.goal_edges:
+            n = self.map.nodes[node]
+            goals.append(se2_compose(self.floor.frame_pose(n.trajectory, n.index), goal_in_node))
+        self.goal = self._refine_goal(fuse_goals(goals))
+        self.track = fm.TrackState(mosaic=self.floor.mosaic.copy())
+        if self.goal is not None:
+            self._replan()
+        if self.verbose:
+            print(f"goal estimates (spawn frame): {[np.round(g, 2).tolist() for g in goals]}")
+            print(f"goal: {None if self.goal is None else np.round(self.goal, 3)}")
+
+    def _refine_goal(self, vggt_goal: np.ndarray | None) -> np.ndarray | None:
+        """The goal from the target views' floor and wall scan against the floor map
+        (``FloorNav.locate_goal``, centimetres when right), checked against VGGT's: the floor
+        fit nearest VGGT's goal, unless one elsewhere fits the walls clearly better."""
+        try:
+            candidates = self.floor.locate_goal(self.targets)
+        except (ValueError, IndexError, cv2.error):
+            candidates = []  # the SDK's pre-flight setup passes junk frames
+        candidates = [c for c in candidates if c[1] >= GOAL_WALL_FIT]
+        if self.verbose:
+            shown = [(np.round(p, 2).tolist(), round(f, 2)) for p, f, _ in candidates[:5]]
+            print(f"floor goal candidates: {shown}")
+        if not candidates:
+            return vggt_goal
+        top = candidates[0]
+        if vggt_goal is None:
+            return top[0] if top[1] >= GOAL_WALL_SURE else None
+        near = [c for c in candidates if np.hypot(*(c[0][:2] - vggt_goal[:2])) < GOAL_NEAR_VGGT_M]
+        if near and not (top[1] >= GOAL_WALL_SURE and top[1] > near[0][1] + GOAL_WALL_MARGIN):
+            return near[0][0]
+        return top[0] if top[1] >= GOAL_WALL_SURE else vggt_goal
+
+    def _largest_group(self, anchors: dict[int, tuple[float, np.ndarray]]) -> set[int]:
+        """Goal anchors that agree on where the goal is in the spawn frame (within
+        ``GOAL_CLUSTER_M``), the group with the most summed overlap. Look-alikes elsewhere
+        in the maze put the goal somewhere else."""
+        where = {}
+        for node, (_, goal_in_node) in anchors.items():
+            n = self.map.nodes[node]
+            pose = self.floor.frame_pose(n.trajectory, n.index)
+            where[node] = se2_compose(pose, goal_in_node)[:2]
+        best: set[int] = set()
+        best_weight = -1.0
+        for node in anchors:
+            group = {m for m in anchors if np.hypot(*(where[m] - where[node])) < GOAL_CLUSTER_M}
+            weight = sum(anchors[m][0] for m in group)
+            if weight > best_weight:
+                best, best_weight = group, weight
+        return best
+
+    def act(self, obs: Observation) -> Action | tuple[Action, int]:
+        """``_act``, within ``max_steps`` ticks for the session: once they are spent the
+        robot checks in where it is, and the last command is cut to fit."""
+        if self.max_steps is not None and obs.step >= self.max_steps:
+            if self.verbose:
+                print(f"step cap: {obs.step} ticks used, checking in")
+            return Action.CHECKIN
+        command = self._act(obs)
+        if self.max_steps is not None and isinstance(command, tuple):
+            action, ticks = command
+            command = (action, max(1, min(ticks, self.max_steps - obs.step)))
+        return command
+
+    def _act(self, obs: Observation) -> Action | tuple[Action, int]:
+        if self.goal is None:
+            return super().act(obs)
+        self._observe(obs.image)
+        if self.queue:
+            command = self.queue.pop(0)
+            return self._send(command, obs.image)
+        self.cycles += 1
+        goal_here = se2_between(self.here, self.goal)
+        remaining = self._remaining()
+        if self.verbose:
+            print(
+                f"cycle {self.cycles}: at {np.round(self.here, 3)} ({self.mode}) "
+                f"route {remaining:.2f} m, {len(self.route)} waypoints"
+            )
+        if self.mode == "docking" or remaining < DOCK_ROUTE_M:
+            command = self._dock(obs.image, goal_here)
+            if command is not None:
+                self.tracking = False  # docking commands are long; dead reckoning from here
+                return self._send(command, obs.image)
+        self.mode = "driving"
+        return self._send(self._drive_route(), obs.image)
+
+    def hud(self) -> list[str]:
+        return [f"{self.mode}  at {np.round(self.here, 2)}", f"route {self._remaining():.2f} m"]
+
+    def panel(self) -> list:
+        return []
+
+    # -- tracking
+
+    def _measure_goal(self, image: np.ndarray, planned_goal: np.ndarray):
+        """The docking scan, checked against the map: along a straight corridor the wall
+        scan fits anywhere, and a robot following such a fit backs away after a phantom.
+        Measurements far from the map's goal are dropped, and one that does not move when
+        the robot does (a phantom, or a wall in the way) tightens the gate."""
+        measured = super()._measure_goal(image, planned_goal)
+        if measured is None:
+            return None
+        rel = measured[0]
+        last = self.dock_last
+        if (
+            last is not None
+            and self.dock_moved >= DOCK_STALL_MOVE_M
+            and np.hypot(*(rel[:2] - last[:2])) < DOCK_STALL_M
+        ):
+            if self.verbose:
+                print("  docking scan stalled: trusting the map's goal")
+            self.dock_gate = DOCK_STRICT_GATE_M
+        self.dock_last = rel.copy()
+        self.dock_moved = 0.0
+        if np.hypot(*(rel[:2] - planned_goal[:2])) > self.dock_gate:
+            return None
+        if abs(wrap(rel[2] - planned_goal[2])) > math.radians(DOCK_SCAN_GATE_DEG):
+            return None
+        if measured[1] >= DOCK_FIT:
+            # The map's goal follows the accepted measurement, so later decisions made on the
+            # map's word agree with it instead of turning the robot back.
+            self.goal = se2_compose(self.here, rel)
+        return measured
+
+    def _send(self, command, image: np.ndarray):
+        if isinstance(command, Action):
+            command = (command, 1)
+        self.sent = command
+        self._remember(command, image)
+        return command
+
+    def _observe(self, image: np.ndarray) -> None:
+        """Move ``here`` by the last command: tracked on the floor while driving, dead
+        reckoned once docking has taken over."""
+        motion = np.zeros(2)  # forward metres, turn radians
+        if self.sent is not None:
+            motion = _motion(*self.sent)
+        if motion[0] and self._stuck(image):
+            motion[0] = 0.0  # the image did not change: a wall stopped the robot
+        # Motion that happened (not merely commanded): a blocked robot's docking scan rightly
+        # stays the same, and only a moving one's must change.
+        if not self.tracking:
+            self.here = se2_compose(self.here, np.array([motion[0], 0.0, motion[1]]))
+            self.dock_moved += abs(float(motion[0]))
+            return
+        before = self.here.copy()
+        fm.step(self.track, image, command=(float(motion[0]), float(motion[1])))
+        self.here = self.track.pose.copy()
+        self.dock_moved += float(np.hypot(*(self.here[:2] - before[:2])))
+        forward = self.sent is not None and self.sent[0] & Action.FORWARD and self.sent[1] >= 3
+        if forward and np.hypot(*(self.here[:2] - before[:2])) < BLOCKED_M:
+            if self.verbose:
+                print("  blocked: re-planning")
+            self._replan()
+            self.queue.append((Action.BACKWARD, 2))
+
+    # -- route
+
+    def _replan(self) -> None:
+        self.queue.clear()
+        planned = self.floor.grid.plan(self.here, self.goal)
+        if planned is None:
+            # Off the map's known free space: head straight for the goal.
+            self.route = [(self.goal[:2].copy(), 0.0)]
+        else:
+            self.route = self._cut_corners(planned[0])
+            if self.verbose:
+                print(f"  route: {planned[1]:.0f} ticks before arcs, {len(self.route)} waypoints")
+        self.leg_start = self.here[:2].copy()
+
+    def _cut_corners(self, points: list[np.ndarray]) -> list[tuple[np.ndarray, float]]:
+        """Waypoints after ``points[0]`` (the robot), each corner replaced by a chord from A
+        before it to B after it, as long as the map leaves the chord clear."""
+        walls = self.floor.grid.wall_points()
+        out: list[tuple[np.ndarray, float]] = []
+        for i in range(1, len(points) - 1):
+            w = points[i]
+            d_in, d_out = w - points[i - 1], points[i + 1] - w
+            len_in, len_out = float(np.hypot(*d_in)), float(np.hypot(*d_out))
+            if len_in < 1e-6 or len_out < 1e-6:
+                continue
+            u_in, u_out = d_in / len_in, d_out / len_out
+            turn = wrap(math.atan2(u_out[1], u_out[0]) - math.atan2(u_in[1], u_in[0]))
+            cut = None
+            if abs(turn) >= ARC_MIN_TURN:
+                # Share each leg with the corner at its other end (the first and last leg end
+                # at the robot and the goal).
+                limit_in = len_in if i == 1 else len_in / 2
+                limit_out = len_out / 2 if i + 1 < len(points) - 1 else len_out - 0.05
+                t = min(ARC_MAX_CUT, limit_in, limit_out)
+                while t >= ARC_MIN_CUT:
+                    a, b = w - t * u_in, w + t * u_out
+                    if _clear(walls, a, b, ARC_CLEARANCE):
+                        cut = (a, b)
+                        break
+                    t -= 0.02
+            if cut is None:
+                out.append((w.copy(), 0.0))
+            else:
+                out.extend([(cut[0], 0.0), (cut[1], turn)])
+        out.append((points[-1].copy(), 0.0))
+        return out
+
+    def _remaining(self) -> float:
+        points = [self.here[:2], *(p for p, _ in self.route)]
+        return float(sum(np.hypot(*(b - a)) for a, b in zip(points[:-1], points[1:], strict=True)))
+
+    def _drive_route(self) -> tuple[Action, int]:
+        while self.route and np.hypot(*(self.route[0][0] - self.here[:2])) < WAYPOINT_M:
+            self.leg_start = self.route.pop(0)[0]
+        if self.route and self.route[0][1] != 0.0:
+            return self._drive_chord()
+        if not self.route:
+            goal_here = se2_between(self.here, self.goal)
+            turn = _ticks(goal_here[2], ANGULAR_PER_TICK)
+            return (Action.LEFT if goal_here[2] > 0 else Action.RIGHT), max(
+                1, min(turn, CHUNK_TICKS)
+            )
+        if _off_segment(self.leg_start, self.route[0][0], self.here[:2]) > OFF_ROUTE_M:
+            self._replan()
+            if self.route[0][1] != 0.0:
+                return self._drive_chord()
+        target = self.route[0][0]
+        d = target - self.here[:2]
+        bearing = wrap(math.atan2(d[1], d[0]) - self.here[2])
+        distance = float(np.hypot(*d))
+        if abs(math.degrees(bearing)) > TURN_FIRST_DEG:
+            turn = min(_ticks(bearing, ANGULAR_PER_TICK), CHUNK_TICKS)
+            if turn:
+                return (Action.LEFT if bearing > 0 else Action.RIGHT), turn
+        return Action.FORWARD, max(1, min(_ticks(distance, LINEAR_PER_TICK), CHUNK_TICKS))
+
+    def _drive_chord(self) -> tuple[Action, int]:
+        """Cut a corner along the chord to the next waypoint B: turn in place to the chord
+        heading less half the arc's turn, drive the chord with arc ticks (straight ticks
+        either side when the chord is longer than the turn needs), and leave the rest of the
+        turn to the next leg. Queued open loop; the next leg corrects what it misses."""
+        b, corner = self.route.pop(0)
+        after = self.route[0][0] if self.route else None
+        c = b - self.here[:2]
+        chord_heading = math.atan2(c[1], c[0])
+        out_heading = (
+            math.atan2(*(after - b)[::-1]) if after is not None else chord_heading + corner / 2
+        )
+        total = wrap(out_heading - self.here[2])
+        steps = _ticks(float(np.hypot(*c)), LINEAR_PER_TICK)
+        arcs = min(steps, int(abs(total) / ANGULAR_PER_TICK))
+        sweep = math.copysign(arcs * ANGULAR_PER_TICK, total)
+        pre = wrap(chord_heading - sweep / 2 - self.here[2])
+        side = Action.LEFT if total > 0 else Action.RIGHT
+        before = (steps - arcs) // 2
+        commands: list[tuple[Action, int]] = []
+        commands += _chunks(Action.LEFT if pre > 0 else Action.RIGHT, _ticks(pre, ANGULAR_PER_TICK))
+        commands += _chunks(Action.FORWARD, before)
+        commands += _chunks(Action.FORWARD | side, arcs)
+        commands += _chunks(Action.FORWARD, steps - arcs - before)
+        self.leg_start = b
+        if not commands:
+            return self._drive_route()
+        self.queue.extend(commands[1:])
+        return commands[0]
+
+
+def _chunks(action: Action, ticks: int) -> list[tuple[Action, int]]:
+    out = []
+    while ticks > 0:
+        out.append((action, min(ticks, CHUNK_TICKS)))
+        ticks -= CHUNK_TICKS
+    return out
+
+
+def _motion(action: Action, ticks: int) -> np.ndarray:
+    """(forward metres, turn radians) a command should produce."""
+    action = Action(action)
+    motion = np.zeros(2)
+    if action & Action.FORWARD:
+        motion[0] = ticks * LINEAR_PER_TICK
+    elif action & Action.BACKWARD:
+        motion[0] = -ticks * LINEAR_PER_TICK
+    sign = -1.0 if action & Action.BACKWARD else 1.0  # reversing inverts steering
+    if action & Action.LEFT:
+        motion[1] = sign * ticks * ANGULAR_PER_TICK
+    elif action & Action.RIGHT:
+        motion[1] = -sign * ticks * ANGULAR_PER_TICK
+    return motion
+
+
+def _off_segment(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> float:
+    d = b - a
+    length2 = float(d @ d)
+    t = 0.0 if length2 < 1e-12 else float(np.clip((p - a) @ d / length2, 0.0, 1.0))
+    return float(np.hypot(*(p - (a + t * d))))
+
+
+if __name__ == "__main__":
+    parser = cli.parser(__doc__)
+    parser.add_argument("--data", help="exploration data directory (default: download/record)")
+    parser.add_argument("--verbose", action="store_true", help="print every decision")
+    parser.add_argument(
+        "--max-steps", type=int, default=None, help="check in after this many ticks (no cap)"
+    )
+    args = parser.parse_args()
+    cli.apply_maze_size(args)
+    challenge = cli.challenge(args)
+    agent = FloorAgent(
+        cli.exploration_data(args, args.data),
+        cache_dir=cli.cache_dir(args),
+        verbose=args.verbose,
+        models=load_models(),
+    )
+    agent.max_steps = args.max_steps
+    run(agent, challenge, **cli.run_options(args))

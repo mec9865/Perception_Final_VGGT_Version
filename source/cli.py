@@ -50,6 +50,13 @@ def parser(description: str) -> argparse.ArgumentParser:
             "No attempt is spent. The first run downloads the texture pack (123 MB)."
         ),
     )
+    p.add_argument(
+        "--size",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --local: an N x N maze (odd; the simulator's default is 31)",
+    )
     p.add_argument("--api-key", default=None, help="your API key (or VIS_NAV_API_KEY in .env)")
     p.add_argument(
         "--server", default=None, help="API base URL (or $VIS_NAV_SERVER; default: course server)"
@@ -89,7 +96,7 @@ def exploration_data(args: argparse.Namespace, data_dir: str | None) -> Path:
         return Path(data_dir)
     challenge_id = challenge(args)
     if args.local is not None:
-        return record_exploration_data(int(args.local))
+        return record_exploration_data(int(args.local), size=getattr(args, "size", None))
     try:
         client = Client(args.api_key, server=args.server)
         path = client.download_exploration_data(challenge_id, "data")
@@ -99,10 +106,53 @@ def exploration_data(args: argparse.Namespace, data_dir: str | None) -> Path:
     return path
 
 
-def record_exploration_data(seed: int, dest: str | Path = "data") -> Path:
-    """``data/local-<seed>/``: what a challenge on this maze would hand out -- three drives
-    through it, a frame every five ticks, ``target.jpg`` -- recorded here the first time."""
-    path = Path(dest) / f"local-{seed}"
+def apply_maze_size(args: argparse.Namespace) -> None:
+    """With ``--local --size N``, make every simulator this process creates an N x N maze.
+
+    The SDK's local session builds ``vis_nav_sim.Simulator(textures, seed, ...)`` without the
+    generator's ``rows``/``cols``, so the size is injected by swapping in a subclass whose
+    defaults are N. Only local runs are affected; a challenge's maze is the server's."""
+    size = getattr(args, "size", None)
+    if size is None or args.local is None:
+        return
+    set_maze_size(size)
+
+
+def set_maze_size(size: int) -> None:
+    if size < 5 or size % 2 == 0:
+        raise SystemExit(f"--size must be odd and at least 5, got {size}")
+    import vis_nav_sim as sim
+
+    base = getattr(sim.Simulator, "_unsized", sim.Simulator)
+
+    class SizedSimulator(base):  # type: ignore[misc, valid-type]
+        _unsized = base
+
+        def __init__(self, *a, rows: int = size, cols: int = size, **kw) -> None:
+            super().__init__(*a, rows=rows, cols=cols, **kw)
+
+    sim.Simulator = SizedSimulator
+
+
+def maze_name(seed: int, size: int | None = None, capture_every: int = 5) -> str:
+    name = f"local-{seed}" if size in (None, 31) else f"local-{seed}-{size}x{size}"
+    return name if capture_every == 5 else f"{name}-every{capture_every}"
+
+
+def cache_dir(args: argparse.Namespace) -> Path:
+    """``cache/<challenge>/`` or ``cache/local-<seed>[-NxN]/``."""
+    if args.local is not None:
+        return ROOT / "cache" / maze_name(int(args.local), getattr(args, "size", None))
+    return ROOT / "cache" / challenge(args).replace(":", "-")
+
+
+def record_exploration_data(
+    seed: int, dest: str | Path = "data", size: int | None = None, capture_every: int = 5
+) -> Path:
+    """``data/local-<seed>/`` (``local-<seed>-<N>x<N>/`` for another size): what a challenge
+    on this maze would hand out -- three drives through it, a frame every five ticks,
+    ``target.jpg`` -- recorded here the first time."""
+    path = Path(dest) / maze_name(seed, size, capture_every)
     if (path / "target.jpg").exists():
         return path
     try:
@@ -116,7 +166,10 @@ def record_exploration_data(seed: int, dest: str | Path = "data") -> Path:
     except FileNotFoundError as exc:
         raise SystemExit(str(exc)) from None
     print(f"recording exploration data for local maze {seed} into {path} ...", flush=True)
-    world = sim.Simulator(textures, seed, motion_noise=sim.DEFAULT_NOISE, motion_seed=seed)
-    summary = world.record(path, routes=3, seed=seed, capture_every=5)
+    shape = {} if size is None else {"rows": size, "cols": size}
+    world = sim.Simulator(textures, seed, motion_noise=sim.DEFAULT_NOISE, motion_seed=seed, **shape)
+    # capture_every: ticks between frames. Challenge datasets differ: the 41x41 practice and
+    # midterm datasets have a frame every tick, the development one every 3.
+    summary = world.record(path, routes=3, seed=seed, capture_every=capture_every)
     print(f"exploration data: {path} ({summary['frames']} frames on {summary['routes']} routes)")
     return path
