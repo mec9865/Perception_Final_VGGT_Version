@@ -98,6 +98,9 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
 - **Check tracking on truth after any tracker change**: all trajectories of local mazes
   7, 8 and 9 (5-tick) and `local-7-41x41-every1` (1-tick, the challenges' format). Fixes
   for one maze have repeatedly broken another.
+- **Sanity-check challenge maps without truth**: each trajectory's tracked span must fit
+  the maze, and tracks should look like clean lattice corridors. A heading flip (90 or 180
+  degrees) gives clean corridors that run out of the maze; plot them (`FloorNav.poses`).
 - Run challenge attempts with `PYTHONIOENCODING=utf-8` when redirecting output: the SDK's
   result box crashes on the Windows code page otherwise (after scoring).
 - **Frame spacing differs per dataset** (5 ticks local, 3 dev, 1 for the 41x41 practice and

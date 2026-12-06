@@ -20,7 +20,7 @@ import numpy as np
 from grid_map import GridMap
 from vggt_geometry import TARGET_CAMERA_HEIGHT_M, wall_distance
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 SCAN_EVERY = 2  # frames between wall scans added to the lattice map
 FRAME_TICK_SAMPLE = 1500  # frames used to estimate the ticks between frames
 WALL_HIT_M = 0.04  # a target-view wall point this close to a mapped wall fits

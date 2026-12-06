@@ -107,7 +107,8 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
   direction (mod 90 degrees) that piles the wall points into the fewest bins.
   `snap_heading` takes the solution nearest the expected heading: the last one, plus the
   commanded turn in live runs. A solution farther away than a frame can turn
-  (`max_turn(frame_ticks)`: 1.2·0.06·N + 0.05 rad; 0.15 rad beyond the command live) is a
+  (`max_turn(frame_ticks)`: 1.2·0.06·N + 0.05 rad, but at least `MIN_SPIN` = 0.35 rad,
+  since far walls misread by 0.1-0.2 rad; 0.15 rad beyond the command live) is a
   **collision spin**, which could have gone either way. The other wall-aligned headings
   within 1.2 rad then compete (also on later frames while the floor has not confirmed
   one). The tracker keeps the wall points of its last ~50 ticks of accepted frames
@@ -123,8 +124,13 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
 - **Collisions.** The motion prior becomes a 6 cm disc (5-tick frames) swept along the
   drive the robot may have made, on its old heading, before the wall stopped it.
 - **Blind frames.** With too few walls for a heading (open rooms), the heading is only
-  predicted: such frames skip the lattice terms, add nothing to the mosaic or the recent
-  walls, and widen the next frame's turn limit by a frame's worth each (exploration).
+  predicted: in exploration as the last turn rate carried on (`rate`, from the last two
+  frames with a wall heading), since a turn in progress keeps going. Such frames skip the
+  lattice terms, add nothing to the mosaic or the recent walls, and widen the next frame's
+  turn limit by a frame's worth each. No heading switch goes farther than `MAX_SWITCH`
+  (2 rad) from the expected heading. Holding the heading through a blind turn once left
+  the midterm's longest trajectory 180 degrees off: a flipped stretch still looks like
+  clean corridors, only running backwards out of the maze.
 - **Floor views.** `floor_view` projects the floor pixels of the frame top-down in map axes,
   as +1 (blue), −1 (white) or 0 (unseen). The camera height and intrinsics are known, and
   the target views use their lower height.
@@ -150,7 +156,8 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
   1-tick frames it used to win, shifting a whole trajectory by a tile.
 
 On mazes 7, 8 and 9 (5-tick recordings) and maze 7 recorded every tick, all twelve
-trajectories track to the end (median 8 mm, worst frame 0.18 m), at about 30-70 ms per
+trajectories track to the end, and every challenge trajectory fits its maze (midterm
+5.8 m in 6.2 m, 41x41 7.8 m in 8.2 m) (median 8 mm, worst frame 0.18 m), at about 30-70 ms per
 frame. 1-tick recordings (`evaluate.py
 --capture-every 1`) are the final's format; check them too after tracker changes.
 

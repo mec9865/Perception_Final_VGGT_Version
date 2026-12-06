@@ -305,6 +305,8 @@ def register(mosaic: Mosaic, view: np.ndarray, x: float, y: float, reach: float 
 
 
 MAX_SPIN = 1.2  # rad: collision spins in the recordings are about 0.85 rad
+MIN_SPIN = 0.35  # rad: the smallest heading jump taken for a collision spin (exploration)
+MAX_SWITCH = 2.0  # rad: no heading switch ever goes this far from the expected heading
 MAX_TURN = 0.35  # rad: the most a frame 5 ticks long turns, with noise (see max_turn)
 LIVE_TURN_SLACK = 0.15  # rad a live frame may turn beyond its command (noise, walls)
 LIVE_HEADING_TRUST = 0.04  # rad a live wall heading may differ from the command's  TUNE
@@ -572,6 +574,7 @@ class TrackState:
     # headings apart: only the true one lays the new scan over the walls just seen
     recent_walls: list = field(default_factory=list)
     blind: int = 0  # frames in a row without a wall heading (the heading only predicted)
+    rate: float = 0.0  # rad per frame turned between the last two frames with a wall heading
 
 
 def _floor_kernel(
@@ -696,14 +699,23 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
     far_points = scan_points(scan, 2.5)[0]
     wall_dir, _ = wall_heading(far_points)
     commanded = None if command is None else float(command[0])
-    predicted = prev[2] if command is None else wrap(prev[2] + command[1])
+    if command is not None:
+        predicted = wrap(prev[2] + command[1])
+    elif state.blind:
+        # Without walls, a robot that was turning keeps turning (exploration turns in long
+        # runs): holding the heading would leave it a quarter turn behind when walls return.
+        predicted = wrap(prev[2] + state.rate)
+    else:
+        predicted = prev[2]
     heading = snap_heading(predicted, wall_dir)
     yaw_source = "walls"
     if heading is None:
         heading, yaw_source = predicted, "none"
     # The walls give the heading modulo 90 degrees; a solution farther than a frame can turn
     # from the expected heading means a collision spin, which could have gone either way.
-    limit = max_turn(state.frame_ticks) if command is None else LIVE_TURN_SLACK
+    # A wall heading misread by 0.1-0.2 rad (far walls) is no spin, and real spins (0.85 rad)
+    # read far beyond MIN_SPIN either way; 1-tick frames would otherwise flag misreads.
+    limit = max(max_turn(state.frame_ticks), MIN_SPIN) if command is None else LIVE_TURN_SLACK
     # Frames without a wall heading only predicted it (no turn, in exploration): the robot
     # may have turned that much more since the last heading read.
     if command is None:
@@ -742,7 +754,7 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
             h = snap_heading(centre, wall_dir)
             if any(abs(wrap(h - o[0])) < 0.05 for o in options):
                 continue
-            if abs(wrap(h - predicted)) > MAX_SPIN + limit * state.stale:
+            if abs(wrap(h - predicted)) > min(MAX_SPIN + limit * state.stale, MAX_SWITCH):
                 continue  # collision spins are 0.85 rad; one-colour floor fits any heading
             v = floor_view(image, h)
             k, b = _floor_kernel(state, v, h, wrap(h - prev[2]), commanded, True)
@@ -844,6 +856,10 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
     )
     state.belief = shifted + 1e-9
     state.pose = np.array([prev[0] + sj * RES, prev[1] + si * RES, heading])
+    if not blind:
+        state.rate = wrap(heading - prev[2]) / (state.blind + 1) if state.frames else 0.0
+        if abs(state.rate) > max_turn(state.frame_ticks):
+            state.rate = 0.0  # a spin or a switch, not a turn that goes on
     state.blind = state.blind + 1 if blind else 0
     if blind:
         pass  # a guessed heading: keep its floor and walls out of the maps
