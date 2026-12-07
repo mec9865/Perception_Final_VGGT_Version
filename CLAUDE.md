@@ -28,6 +28,7 @@ changing anything under `source/floor_*`, `grid_map.py` or `source/vggt_*`.
 uv run source/evaluate.py --seeds 7,8,9 --size 41 --agent floor   # headless, scored with truth
 uv run source/evaluate.py --seeds 7 --size 41 --agent floor --verbose  # decisions + true pose
 uv run source/evaluate.py --seeds 7 --size 41 --agent floor --capture-every 1  # final-like data
+uv run source/evaluate.py --seeds 7,8,9 --size 41 --agent floor --motion-seed 4 --drop-every 15  # noise, lost steps
 uv run source/floor_agent.py --local 7 --size 41           # same agent with the viewer window
 uv run source/floor_agent.py --challenge <id> --yes --no-browser --max-steps 4000  # server attempt (ask first)
 uv run source/vggt_check.py --seed 7 --size 41 --pairs 60  # VGGT accuracy on known poses
@@ -110,6 +111,9 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
   corners with them, which is how its routes beat the oracle's tick count.
 - **Exploration action labels lag and are unreliable** (blocked moves still count, IDLE frames
   still move). The tracker ignores them; live, it uses the commands it sent.
+- **Connections drop mid-run** (midterm attempt 26). The SDK reconnects and returns the
+  resumed state; the step in flight may not have been applied. `FloorAgent._account` tracks
+  with the ticks `obs.step` counted, not the ones sent, and re-sends the rest.
 - **Ground truth stays out of the agent.** `session.pose()`, `world.grid` and `maze_truth`
   are for evaluation only; the server provides none of them.
 - `setup()` runs twice per real run, the first time with random frames for the SDK's

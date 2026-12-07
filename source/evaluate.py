@@ -42,6 +42,7 @@ def run_one(
     max_ticks: int,
     agent_kind: str = "vggt",
     capture_every: int = 5,
+    drop_every: int = 0,
 ) -> dict:
     cli.set_maze_size(size)
     data_dir = cli.record_exploration_data(
@@ -77,6 +78,7 @@ def run_one(
     trail = [world.pose()]
     result = None
     reason = "decision limit"
+    steps = 0
     for _ in range(MAX_DECISIONS):
         action, ticks = decide(agent.act(obs), 1)
         if action & int(Action.CHECKIN):
@@ -90,6 +92,13 @@ def run_one(
             reason = "step budget"
             break
         if ticks == 0:
+            continue
+        steps += 1
+        if drop_every and steps % drop_every == 0:
+            # A dropped connection whose step the server never applied: the resumed session
+            # hands back the state it is in, unchanged.
+            if verbose:
+                print(f"    dropped {Action(action).name} x{ticks}")
             continue
         obs = session.step(action, max(1, min(ticks, obs.steps_left, 256)))
         trail.append(world.pose())
@@ -129,6 +138,9 @@ def main() -> None:
     )
     parser.add_argument("--motion-seed", type=int, default=1, help="motion noise seed")
     parser.add_argument("--max-ticks", type=int, default=20000, help="tick budget per run")
+    parser.add_argument(
+        "--drop-every", type=int, default=0, help="lose every Nth step unapplied (reconnects)"
+    )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--agent", choices=("vggt", "floor"), default="vggt")
     parser.add_argument(
@@ -150,6 +162,7 @@ def main() -> None:
             max_ticks=args.max_ticks,
             agent_kind=args.agent,
             capture_every=args.capture_every,
+            drop_every=args.drop_every,
         )
         print(json.dumps(report), flush=True)
         reports.append(report)

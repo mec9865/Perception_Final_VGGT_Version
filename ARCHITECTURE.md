@@ -205,6 +205,12 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   cycles (up to 200 ticks on fa948). It drives instead. Straying 0.1 m off the leg
   re-plans. A forward command whose image did not change counts as no motion. If the
   tracker saw no motion, the robot backs up and re-plans.
+- **Dropped connections.** When the websocket drops, the SDK reconnects and hands back the
+  resumed state, and the step in flight may never have been applied. The agent tracks with
+  the ticks the session actually counted (`obs.step` against the last frame's) and re-sends
+  the missing ones; tracking the lost step as done put midterm attempt 26 a corridor off.
+  `evaluate.py --drop-every N` loses every Nth step: with 15, mazes 8 and 9 failed without
+  this and all three are 10/10 with it.
 - **Docking.** Within 0.6 m of route, and only on the route's last straight leg (docking
   drives straight at the goal: cutting fa948's last corner spun the robot about 55 degrees
   unseen), the VGGT agent's `_dock` measures the goal directly with the target views' 360
@@ -356,6 +362,6 @@ measures VGGT's relative-pose, scale and line-of-sight accuracy on views rendere
 poses, which is how thresholds should be re-tuned.
 
 Results with the goal by wall fit + look and no turn dithering: local 41x41 mazes 7, 8 and 9
-all 10/10 (689/859, 904/1240 and 757/1003 ticks against the oracle; 1.5-2.4 cm, 0.6-2.6
+all 10/10 with motion seeds 1-9 (with seed 1: 689/859, 904/1240 and 757/1003 ticks against the oracle; 1.5-2.4 cm, 0.6-2.6
 degrees). Practice challenges: midterm `7334034f4eb3` 10/10 (0.04 m, 0 degrees, 737 steps)
 and 41x41 `fa948e96c322` 10/10 (0.02 m, 3 degrees, 691 steps), both SPL 1.00.

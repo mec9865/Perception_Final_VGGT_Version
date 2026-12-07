@@ -109,6 +109,7 @@ class FloorAgent(VGGTAgent):
         self.track = fm.TrackState()
         self.here = np.zeros(3)  # robot pose, spawn frame
         self.sent: tuple[Action, int] | None = None  # command whose motion the frame shows
+        self.last_step: int | None = None  # the session's tick count at the last frame
         self.tracking = True
         self.dock_last: np.ndarray | None = None  # last docking scan's goal, robot frame
         self.dock_moved = 0.0  # metres commanded since that scan
@@ -183,11 +184,31 @@ class FloorAgent(VGGTAgent):
             if self.verbose:
                 print(f"step cap: {obs.step} ticks used, checking in")
             return Action.CHECKIN
+        self._account(obs.step)
         command = self._act(obs)
         if self.max_steps is not None and isinstance(command, tuple):
             action, ticks = command
             command = (action, max(1, min(ticks, self.max_steps - obs.step)))
+            if self.sent is not None and self.sent[0] == action:
+                self.sent = command
         return command
+
+    def _account(self, step: int) -> None:
+        """Make ``sent`` what the session actually applied. When the connection drops, the
+        SDK hands back the resumed state, and the step may not have been applied: tracking
+        it as done put midterm attempt 26 a corridor off. Missing ticks go back on the
+        queue."""
+        last, self.last_step = self.last_step, step
+        if last is None or self.sent is None or self.goal is None:
+            return
+        action, ticks = self.sent
+        applied = max(0, step - last)
+        if applied >= ticks:
+            return
+        if self.verbose:
+            print(f"  {action.name} x{ticks} applied {applied} ticks: re-sending the rest")
+        self.queue.insert(0, (action, ticks - applied))
+        self.sent = (action, applied) if applied else None
 
     def _act(self, obs: Observation) -> Action | tuple[Action, int]:
         if self.goal is None:
