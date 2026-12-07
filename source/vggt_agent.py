@@ -154,6 +154,7 @@ class VGGTAgent(Agent):
         # robot pose then, goal pose measured in this frame or None).
         self.odom = np.zeros(3)
         self.dock_scans: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+        self.dock_aligned: np.ndarray | None = None
         self.goal_scan: ScanMatcher | None = None
         self.mode = "start"
         self.cycles = 0
@@ -312,12 +313,14 @@ class VGGTAgent(Agent):
             combined.append(_move_points(points, rel))
             if goal_odom is not None:
                 guesses.append(se2_inverse(se2_between(self.odom, goal_odom)))
-        robot_in_goal, fit = self.goal_scan.align(np.concatenate(combined), guesses)
+        self.dock_aligned = np.concatenate(combined)  # the scan the measurement rests on
+        robot_in_goal, fit = self.goal_scan.align(self.dock_aligned, guesses)
         if fit < DOCK_FIT and len(combined) > 1:
             # Dead reckoning may have slipped: the current view alone.
             alone, alone_fit = self.goal_scan.align(scan, guesses)
             if alone_fit > fit:
                 robot_in_goal, fit = alone, alone_fit
+                self.dock_aligned = scan
         goal_here = se2_inverse(robot_in_goal)
         trusted = fit >= DOCK_FIT
         self.dock_scans.append(

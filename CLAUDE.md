@@ -111,6 +111,13 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
   corners with them, which is how its routes beat the oracle's tick count.
 - **Exploration action labels lag and are unreliable** (blocked moves still count, IDLE frames
   still move). The tracker ignores them; live, it uses the commands it sent.
+- **The development server's robot veers** 0.03-0.06 rad per 0.15 m driven, one way per
+  session; the local simulator and the practice servers barely do. The tracker learns it
+  (`LIVE_DRIVE_YAW`, `LIVE_DRIVE_CONF`, `TrackState.drive_yaw`). Check heading changes on
+  local maze 9 (open start, misread walls) and on the development map.
+- **Server-only failures**: run with `--record-frames DIR` and replay the frames through
+  `floor_map.step` (from `TrackState(mosaic=FloorNav mosaic)`, with the recorded motions):
+  the replay reproduces the live poses exactly.
 - **Connections drop mid-run** (midterm attempt 26). The SDK reconnects and returns the
   resumed state; the step in flight may not have been applied. `FloorAgent._account` tracks
   with the ticks `obs.step` counted, not the ones sent, and re-sends the rest.

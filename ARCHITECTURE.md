@@ -121,6 +121,17 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
   checkerboard turned 90 degrees about a square's centre is itself. In live runs a wall
   heading that disagrees with the commanded turn (accurate to a few percent) is replaced
   by the command after a pure turn, and competes with it after a drive.
+- **Live drive yaw.** On the development server the robot veers steadily one way for a whole
+  session, 0.03-0.06 rad per 0.15 m forward (left in one session, right in the next). The
+  walls saw it, but a wall heading more than 0.04 rad from the command lost to the command
+  (the nearest to the prediction), the tracked heading drifted 9 degrees off, and the robot
+  steered by it into walls. After a drive a wall heading may now differ by
+  `LIVE_DRIVE_YAW` (0.6 rad per metre driven) more, but only with a `wall_heading`
+  confidence of at least `LIVE_DRIVE_CONF` (1.35): maze 9's open start misreads the heading
+  by 0.1 rad at confidence 1.05-1.22, the development drift reads at 1.40-1.95. The
+  session's yaw per metre is also learnt (`TrackState.drive_yaw`, a running average of
+  clear readings) and added to the predicted heading, so frames with weak walls predict
+  it too.
 - **Collisions.** The motion prior becomes a 6 cm disc (5-tick frames) swept along the
   drive the robot may have made, on its old heading, before the wall stopped it.
 - **Blind frames.** With too few walls for a heading (open rooms), the heading is only
@@ -193,6 +204,14 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   best wrong place scores 0.94-1.24 (maze 9's mirror image). Look is what fixed fa948e96c322:
   its views look down long corridors, VGGT found one wrong anchor, and wall fit alone
   (0.73) was not sure enough to overrule it. Scoring takes about 2 s.
+- **Goal polish.** `FloorNav.polish_goal` searches ±0.24 m and ±6 degrees around the goal
+  (coarse, then fine) for the pose whose map walls agree best with the four target views'
+  wall ranges (share of columns whose ray meets a mapped wall within 8 cm of the view's
+  range). `_polish_goal` takes it only when the goal agrees less than 0.8 and the pose found
+  agrees 0.1 more. VGGT's goal agrees 0.87-0.90 on local mazes 7-9 and both practice maps,
+  where it is 1-2 cm off and the polish would move it 1-6 cm; on the development map it
+  agreed 0.71 and sat 0.12 m along a corridor (runs that checked in on it were 0.13 m off),
+  and the polish moves it to where the docking scans that could tell put it.
 - **Corners as arcs.** `_cut_corners` replaces each corner of the route by a chord from A
   before it to B after it, up to 0.4 m each side, kept 0.15 m from the map's walls. A chord
   is driven as arc ticks (`FORWARD|LEFT`: 0.03 m and 0.06 rad in one tick), with in-place
@@ -203,7 +222,10 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   last turn (no more ticks than it, the other way): near a waypoint a centimetre of tracking
   jitter swings the bearing by several ticks, and the robot dithered in place for 70-100
   cycles (up to 200 ticks on fa948). It drives instead. Straying 0.1 m off the leg
-  re-plans. A forward command whose image did not change counts as no motion. If the
+  re-plans. A forward command whose image did not change counts as no motion, and so does
+  one from a view with no floor in its bottom quarter (under 5%; a wall nearer than the
+  camera sees the floor). With neither floor nor walls to track, the tracker had taken the
+  commands as driven and moved a robot pressed into a corner 1.8 m through the wall. If the
   tracker saw no motion, the robot backs up and re-plans.
 - **Dropped connections.** When the websocket drops, the SDK reconnects and hands back the
   resumed state, and the step in flight may never have been applied. The agent tracks with
@@ -222,7 +244,10 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   away after a phantom). Gating against the goal as earlier scans moved it let fa948's goal
   walk 33 degrees, 27 at a time. A scan that does not change while the robot really moved
   0.1 m tightens that gate to 0.15 m. An accepted scan moves the map's goal, so the two
-  stop disagreeing. When the scans confirm nothing but the tracked pose is on the map's goal
+  stop disagreeing, but only along directions it fixes (`_constrained`): the scan slid
+  0.12 m each way along eight directions; along one where its fit drops less than 0.15, the
+  goal keeps the map's position (the development map's goal is in a corridor, and a scan
+  walked it 0.19 m along it). Accepted scans on local mazes drop at least 0.25 every way. When the scans confirm nothing but the tracked pose is on the map's goal
   after the look-around, the floor agent checks in (`trust_map_goal`) instead of turning
   between the look-around and the goal heading until its docking cycles run out.
 - **Step cap.** `--max-steps N`: past N ticks the robot checks in where it is.
@@ -365,3 +390,11 @@ Results with the goal by wall fit + look and no turn dithering: local 41x41 maze
 all 10/10 with motion seeds 1-9 (with seed 1: 689/859, 904/1240 and 757/1003 ticks against the oracle; 1.5-2.4 cm, 0.6-2.6
 degrees). Practice challenges: midterm `7334034f4eb3` 10/10 (0.04 m, 0 degrees, 737 steps)
 and 41x41 `fa948e96c322` 10/10 (0.02 m, 3 degrees, 691 steps), both SPL 1.00.
+
+The development challenge `515b23a3c14a` (31x31, 3 ticks per exploration frame) failed or
+lost points in 7 of its first 11 runs here (attempts 105-115): a goal 0.12 m along a
+corridor, docking scans that slid it there, and the server's drive yaw. With the drive yaw,
+no-floor and goal polish changes, attempts 116-118 were 10/10 (0.00-0.02 m, SPL 1.00).
+`floor_agent.py --record-frames DIR` saves every tracked frame with the motion it was
+tracked with; replaying them through `floor_map.step` from the cached mosaic reproduces the
+live poses exactly, which is how server-only failures are diagnosed.

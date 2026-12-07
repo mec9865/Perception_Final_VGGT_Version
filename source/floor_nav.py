@@ -29,6 +29,9 @@ GOAL_LOOK_TOP = 25  # best wall-fitting goal candidates also scored by appearanc
 GOAL_LOOK_M = 0.35  # exploration frames this close to a candidate show what it sees
 GOAL_LOOK_DEG = 30.0  # ... and facing within this of a target view's heading
 GOAL_LOOK_EVERY = 3  # of those, every this many frames are compared
+POLISH_TOL_M = 0.08  # a target-view wall range this close to the map's along its ray agrees
+POLISH_SPAN_M = 0.24  # the polish searches this far around the goal ...
+POLISH_SPAN_DEG = 6.0  # ... and this far in heading
 
 
 def trajectory_dirs(data_dir: Path) -> list[Path]:
@@ -91,6 +94,54 @@ class FloorNav:
         ranked = [(p, w, a, looks[i] if i < len(looks) else 0.0) for i, (p, w, a) in enumerate(out)]
         ranked.sort(key=lambda c: -(c[1] + c[3]))
         return ranked
+
+    def polish_goal(
+        self, targets: list[np.ndarray], goal: np.ndarray
+    ) -> tuple[np.ndarray, float, float]:
+        """The pose near ``goal`` whose map walls best agree with the four target views' wall
+        ranges (share of columns within ``POLISH_TOL_M``), its agreement, and the goal's own.
+        A coarse then a fine grid. Along a corridor the scan of one view fits anywhere, but
+        the four views' long sightlines do not: on the development map VGGT's goal agreed
+        0.71 and sat 0.12 m along one; the pose found agreed 0.92."""
+        bearings = fm.camera_bearings(targets[0].shape[1])[::8]
+        yaw_off, want = [], []
+        for v, image in enumerate(targets):
+            scan = np.minimum(wall_distance(image, TARGET_CAMERA_HEIGHT_M)[::8], GOAL_SCAN_RANGE)
+            use = scan * np.cos(bearings) > 0.2  # the floor's edge right below the camera
+            yaw_off.append(v * np.pi / 2 + bearings[use])
+            want.append(scan[use])
+        yaw_off, want = np.concatenate(yaw_off), np.concatenate(want)
+        distance, origin = self._wall_distance_map()
+        steps = np.arange(0.05, GOAL_SCAN_RANGE + 0.1, 0.02)
+
+        def agreement(poses: np.ndarray) -> np.ndarray:
+            yaws = poses[:, 2:3] + yaw_off[None, :]
+            px = poses[:, 0, None, None] + steps * np.cos(yaws)[..., None]
+            py = poses[:, 1, None, None] + steps * np.sin(yaws)[..., None]
+            cols = np.clip(
+                np.round((px - origin[0]) / fm.RES).astype(int), 0, distance.shape[1] - 1
+            )
+            rows = np.clip(
+                np.round((py - origin[1]) / fm.RES).astype(int), 0, distance.shape[0] - 1
+            )
+            hit = distance[rows, cols] < 0.03
+            seen = np.where(hit.any(-1), steps[np.argmax(hit, -1)], GOAL_SCAN_RANGE + 0.1)
+            return (np.abs(np.minimum(seen, GOAL_SCAN_RANGE) - want) < POLISH_TOL_M).mean(-1)
+
+        def grid(centre, span, step, span_deg, step_deg):
+            xy = np.arange(-span, span + 1e-9, step)
+            yaw = np.radians(np.arange(-span_deg, span_deg + 1e-9, step_deg))
+            x, y, h = np.meshgrid(xy, xy, yaw, indexing="ij")
+            return np.stack([x.ravel(), y.ravel(), h.ravel()], 1) + centre
+
+        own = float(agreement(goal[None])[0])
+        poses = grid(goal, POLISH_SPAN_M, 0.04, POLISH_SPAN_DEG, 2.0)
+        best = poses[int(np.argmax(agreement(poses)))]
+        poses = grid(best, 0.04, 0.01, 2.0, 0.5)
+        score = agreement(poses)
+        best = poses[int(np.argmax(score))].copy()
+        best[2] = (best[2] + np.pi) % (2 * np.pi) - np.pi
+        return best, float(score.max()), own
 
     def _looks(self, targets: list[np.ndarray], poses: list[np.ndarray]) -> list[float]:
         """For each pose: how much the exploration frames taken there, facing each target

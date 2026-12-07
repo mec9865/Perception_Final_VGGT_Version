@@ -21,6 +21,7 @@ waypoint, drive to it, next. Near the goal, dock as the VGGT agent does.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -31,7 +32,15 @@ import numpy as np
 from floor_nav import FloorNav
 from grid_map import _clear
 from vggt_agent import DOCK_FIT, VGGTAgent, load_models
-from vggt_geometry import VGGTGeometry, se2_between, se2_compose, wrap
+from vggt_geometry import (
+    FLOOR_COLOURS,
+    FLOOR_TOLERANCE,
+    VGGTGeometry,
+    se2_between,
+    se2_compose,
+    se2_inverse,
+    wrap,
+)
 from vggt_map import ANGULAR_PER_TICK, LINEAR_PER_TICK, Retriever
 from vis_nav_sdk import Action, Observation, SessionInfo, run
 
@@ -40,6 +49,7 @@ WAYPOINT_M = 0.04  # a waypoint this close is reached
 TURN_FIRST_DEG = 2.0  # turn to face the waypoint when off by more than this (1 tick: 3.4)
 OFF_ROUTE_M = 0.10  # re-plan when this far from the route segment being followed
 BLOCKED_M = 0.01  # a forward command that moved less than this was blocked
+NO_FLOOR = 0.05  # floor share of the image's bottom quarter below which a wall fills the view
 DOCK_ROUTE_M = 0.6  # remaining route length at which docking takes over
 GOAL_CLUSTER_M = 0.25  # goal estimates this close together are one place
 DOCK_SCAN_GATE_M = 0.2  # docking scans farther than this from the map's goal are ignored
@@ -47,12 +57,16 @@ DOCK_SCAN_GATE_DEG = 15.0  # ... or whose goal heading differs from the map's by
 DOCK_STALL_M = 0.03  # a docking scan this unchanged after a move chases a phantom ...
 DOCK_STALL_MOVE_M = 0.1  # ... when the move was at least this long
 DOCK_STRICT_GATE_M = 0.15  # the gate after such a stall
+DOCK_FLAT_SHIFT_M = 0.12  # a docking scan slid this far along a direction ...
+DOCK_FLAT_DROP = 0.15  # ... losing less fit than this does not fix the goal that way (TUNE)
 # Floor goal candidates are scored by wall fit + look (``FloorNav.locate_goal``): the true goal
 # scored 1.32-1.55 on local mazes 7-9 and both practice maps, the best wrong place 0.94-1.24.
 GOAL_SCORE_MIN = 0.8  # candidates scoring less are dropped
 GOAL_SCORE_SURE = 1.25  # a candidate scoring this much stands on its own  TUNE
 GOAL_SCORE_MARGIN = 0.1  # ... and overrules VGGT's place only when this much better
 GOAL_NEAR_VGGT_M = 0.5  # floor candidates this close to VGGT's goal refine it
+GOAL_POLISH_BELOW = 0.8  # a goal whose walls agree less with the views' is polished  TUNE
+GOAL_POLISH_GAIN = 0.1  # ... to a pose nearby agreeing at least this much more
 # Corners are cut by a chord driven as arc ticks (FORWARD|LEFT: 0.03 m and 0.06 rad in one
 # tick), so the turn overlaps the driving.
 ARC_MIN_TURN = 0.2  # rad: smaller bends are driven as they are
@@ -84,6 +98,7 @@ class FloorAgent(VGGTAgent):
     MAP_EDGES = False  # the VGGT map only recognises places; the floor map plans
     trust_map_goal = True  # tracked to about 2 cm on the floor; the goal placed to about 1 cm
     max_steps: int | None = None  # ticks a session may use before checking in (None: no cap)
+    record_dir: Path | None = None  # where to save tracked frames (``_record``)
 
     def __init__(
         self,
@@ -115,6 +130,10 @@ class FloorAgent(VGGTAgent):
         self.dock_moved = 0.0  # metres commanded since that scan
         self.dock_gate = DOCK_SCAN_GATE_M
         self.placed_goal: np.ndarray | None = None  # the goal as setup placed it
+        self.recorded = 0
+        if self.record_dir is not None:
+            # setup runs again after the SDK's pre-flight check: start the record afresh.
+            (self.record_dir / "track.jsonl").unlink(missing_ok=True)
 
     # -- Agent
 
@@ -126,6 +145,8 @@ class FloorAgent(VGGTAgent):
             n = self.map.nodes[node]
             goals.append(se2_compose(self.floor.frame_pose(n.trajectory, n.index), goal_in_node))
         self.goal = self._refine_goal(fuse_goals(goals))
+        if self.goal is not None:
+            self.goal = self._polish_goal(self.goal)
         self.placed_goal = None if self.goal is None else self.goal.copy()
         self.track = fm.TrackState(mosaic=self.floor.mosaic.copy())
         if self.goal is not None:
@@ -158,6 +179,22 @@ class FloorAgent(VGGTAgent):
         if near and not (sure and top[1] > near[0][1] + GOAL_SCORE_MARGIN):
             return near[0][0]
         return top[0] if sure else vggt_goal
+
+    def _polish_goal(self, goal: np.ndarray) -> np.ndarray:
+        """The goal moved to where the map's walls agree with the target views, only when
+        they agree poorly where it is: placed well (0.87-0.90 on local and practice mazes),
+        VGGT's centimetres beat the scans' (polishing would move them 2-6 cm)."""
+        try:
+            polished, score, own = self.floor.polish_goal(self.targets, goal)
+        except (ValueError, IndexError, cv2.error):
+            return goal  # the SDK's pre-flight setup passes junk frames
+        if self.verbose:
+            print(
+                f"goal polish: walls agree {own:.2f} there, {score:.2f} at {np.round(polished, 3)}"
+            )
+        if own < GOAL_POLISH_BELOW and score >= own + GOAL_POLISH_GAIN:
+            return polished
+        return goal
 
     def _largest_group(self, anchors: dict[int, tuple[float, np.ndarray]]) -> set[int]:
         """Goal anchors that agree on where the goal is in the spawn frame (within
@@ -274,10 +311,47 @@ class FloorAgent(VGGTAgent):
                 print(f" docking scan (fit {measured[1]:.2f}) {off_m:.2f} m {off_deg:.0f} deg off")
             return None
         if measured[1] >= DOCK_FIT:
+            rel = self._constrained(rel)
+            measured = (rel, measured[1])
             # The map's goal follows the accepted measurement, so later decisions made on the
             # map's word agree with it instead of turning the robot back.
             self.goal = se2_compose(self.here, rel)
         return measured
+
+    def _constrained(self, rel: np.ndarray) -> np.ndarray:
+        """The measured goal (robot frame), keeping the map's goal along any direction the
+        scan does not fix: a corridor's walls fit as well slid along it, and on the
+        development map a scan walked the goal 0.19 m along one, off the goal."""
+        scan = self.dock_aligned
+        if scan is None or len(scan) == 0:
+            return rel
+        robot = se2_inverse(rel)  # the robot in the goal's frame
+        mapped = se2_inverse(se2_between(self.here, self.goal))
+        base = self.goal_scan.fit(scan, robot, 0.03)
+        flats = []
+        for angle in np.arange(0.0, math.pi, math.pi / 8):
+            d = np.array([math.cos(angle), math.sin(angle)])
+            shifted = max(
+                self.goal_scan.fit(scan, robot + np.r_[sign * DOCK_FLAT_SHIFT_M * d, 0.0], 0.03)
+                for sign in (-1.0, 1.0)
+            )
+            flats.append((base - shifted, angle, d))
+        drop, angle, d = min(flats, key=lambda f: f[0])
+        if drop >= DOCK_FLAT_DROP:
+            if self.verbose:
+                print(f"  docking scan fixed every way (fit {base:.2f}, slid {base - drop:.2f})")
+            return rel
+        across = max(flats, key=lambda f: abs(math.sin(f[1] - angle)))  # perpendicular
+        if across[0] < DOCK_FLAT_DROP:
+            robot[:2] = mapped[:2]  # fixes neither way: the map's position
+        else:
+            robot[:2] += float((mapped[:2] - robot[:2]) @ d) * d
+        if self.verbose:
+            print(
+                f"  docking scan flat along {math.degrees(angle):.0f} deg "
+                f"(fit {base:.2f}, slid {base - drop:.2f}): the map's goal along it"
+            )
+        return se2_inverse(robot)
 
     def _send(self, command, image: np.ndarray):
         if isinstance(command, Action):
@@ -298,6 +372,11 @@ class FloorAgent(VGGTAgent):
             motion = _motion(*self.sent)
         if motion[0] and self._stuck(image):
             motion[0] = 0.0  # the image did not change: a wall stopped the robot
+        if motion[0] > 0 and _floor_share(image) < NO_FLOOR:
+            # Nothing but wall in view: closer than the camera sees the floor, so no forward
+            # move went anywhere. With neither floor nor walls to track, the tracker took the
+            # commands as driven and drove the development map's robot 1.8 m through a wall.
+            motion[0] = 0.0
         # Motion that happened (not merely commanded): a blocked robot's docking scan rightly
         # stays the same, and only a moving one's must change.
         if not self.tracking:
@@ -307,6 +386,8 @@ class FloorAgent(VGGTAgent):
         before = self.here.copy()
         fm.step(self.track, image, command=(float(motion[0]), float(motion[1])))
         self.here = self.track.pose.copy()
+        if self.record_dir is not None:
+            self._record(image, motion)
         self.dock_moved += float(np.hypot(*(self.here[:2] - before[:2])))
         forward = self.sent is not None and self.sent[0] & Action.FORWARD and self.sent[1] >= 3
         if forward and np.hypot(*(self.here[:2] - before[:2])) < BLOCKED_M:
@@ -314,6 +395,23 @@ class FloorAgent(VGGTAgent):
                 print("  blocked: re-planning")
             self._replan()
             self.queue.append((Action.BACKWARD, 2))
+
+    def _record(self, image: np.ndarray, motion: np.ndarray) -> None:
+        """Every tracked frame with the motion it was tracked with, for replaying the tracker
+        offline (``--record-frames``): the server gives no truth to compare with."""
+        n = self.recorded
+        self.recorded += 1
+        cv2.imwrite(str(self.record_dir / f"{n:05d}.png"), image)
+        line = {
+            "frame": n,
+            "cycle": self.cycles,
+            "mode": self.mode,
+            "motion": [float(motion[0]), float(motion[1])],
+            "sent": None if self.sent is None else [int(self.sent[0]), self.sent[1]],
+            "pose": [round(float(v), 4) for v in self.here],
+        }
+        with open(self.record_dir / "track.jsonl", "a", encoding="utf-8") as out:
+            out.write(json.dumps(line) + "\n")
 
     # -- route
 
@@ -458,6 +556,13 @@ def _off_segment(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> float:
     return float(np.hypot(*(p - (a + t * d))))
 
 
+def _floor_share(image: np.ndarray) -> float:
+    """Share of the image's bottom quarter that is floor (the floor's two colours)."""
+    px = image[image.shape[0] * 3 // 4 :].astype(np.float32)
+    d = np.linalg.norm(px[..., None, :] - FLOOR_COLOURS, axis=-1).min(-1)
+    return float((d < FLOOR_TOLERANCE).mean())
+
+
 if __name__ == "__main__":
     parser = cli.parser(__doc__)
     parser.add_argument("--data", help="exploration data directory (default: download/record)")
@@ -465,6 +570,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-steps", type=int, default=None, help="check in after this many ticks (no cap)"
     )
+    parser.add_argument("--record-frames", help="save every tracked frame here (replay)")
     args = parser.parse_args()
     cli.apply_maze_size(args)
     challenge = cli.challenge(args)
@@ -475,4 +581,7 @@ if __name__ == "__main__":
         models=load_models(),
     )
     agent.max_steps = args.max_steps
+    if args.record_frames:
+        agent.record_dir = Path(args.record_frames)
+        agent.record_dir.mkdir(parents=True, exist_ok=True)
     run(agent, challenge, **cli.run_options(args))

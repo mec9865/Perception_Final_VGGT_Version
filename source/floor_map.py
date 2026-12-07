@@ -311,6 +311,10 @@ MAX_TURN = 0.35  # rad: the most a frame 5 ticks long turns, with noise (see max
 LIVE_TURN_SLACK = 0.15  # rad a live frame may turn beyond its command (noise, walls)
 LIVE_HEADING_TRUST = 0.04  # rad a live wall heading may differ from the command's  TUNE
 LIVE_TURN_NOISE = 0.15  # share of a commanded turn the robot may miss by
+LIVE_DRIVE_YAW = 0.6  # rad per metre a live drive may yaw unasked (development server)  TUNE
+LIVE_DRIVE_CONF = 1.35  # wall_heading confidence needed to take that yaw  TUNE
+DRIVE_LEARN_M = 0.05  # metres a live frame must drive to measure that yaw
+DRIVE_LEARN_RATE = 0.2  # running-average weight of each measurement
 TURNING = 0.1  # rad between frames above which the robot is taken to be turning
 MIN_OVERLAP = 1500  # floor pixels in common for a floor comparison to count
 AGREE_MIN = 0.85  # best floor agreement below which the floor says nothing this frame
@@ -575,6 +579,7 @@ class TrackState:
     recent_walls: list = field(default_factory=list)
     blind: int = 0  # frames in a row without a wall heading (the heading only predicted)
     rate: float = 0.0  # rad per frame turned between the last two frames with a wall heading
+    drive_yaw: float = 0.0  # rad per metre live drives yaw unasked (learnt; LIVE_DRIVE_YAW)
 
 
 def _floor_kernel(
@@ -697,10 +702,10 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
     scan = wall_distance(image)
     points, ranges = scan_points(scan)
     far_points = scan_points(scan, 2.5)[0]
-    wall_dir, _ = wall_heading(far_points)
+    wall_dir, wall_conf = wall_heading(far_points)
     commanded = None if command is None else float(command[0])
     if command is not None:
-        predicted = wrap(prev[2] + command[1])
+        predicted = wrap(prev[2] + command[1] + state.drive_yaw * command[0])
     elif state.blind:
         # Without walls, a robot that was turning keeps turning (exploration turns in long
         # runs): holding the heading would leave it a quarter turn behind when walls return.
@@ -727,6 +732,12 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
         # misread the heading by 0.2 rad. A disagreement after a pure turn is the walls';
         # after driving it may be a collision, and the commanded heading competes.
         bound = LIVE_HEADING_TRUST + LIVE_TURN_NOISE * abs(command[1])
+        if wall_conf >= LIVE_DRIVE_CONF:
+            # Driving yaws the robot a little on its own: 0.03-0.06 rad per 0.15 m on the
+            # development server, which the walls saw while the command's heading, preferred
+            # as the nearest, drifted 9 degrees off and the robot steered by it into walls.
+            # Only clear wall readings: maze 9's open start misreads by 0.1 rad (conf 1.2).
+            bound += LIVE_DRIVE_YAW * abs(command[0])
         if abs(wrap(heading - predicted)) > bound:
             if command[0] <= 0:
                 heading, yaw_source, spin = predicted, "command", False
@@ -856,6 +867,18 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
     )
     state.belief = shifted + 1e-9
     state.pose = np.array([prev[0] + sj * RES, prev[1] + si * RES, heading])
+    if (
+        command is not None
+        and command[0] > DRIVE_LEARN_M
+        and yaw_source == "walls"
+        and wall_conf >= LIVE_DRIVE_CONF
+        and not spin
+    ):
+        # The robot's own yaw per metre driven, from clear wall readings: a session's robot
+        # keeps veering the same way, and frames with weak walls then predict it.
+        seen = wrap(heading - prev[2] - command[1]) / command[0]
+        seen = float(np.clip(seen, -LIVE_DRIVE_YAW, LIVE_DRIVE_YAW))
+        state.drive_yaw += DRIVE_LEARN_RATE * (seen - state.drive_yaw)
     if not blind:
         state.rate = wrap(heading - prev[2]) / (state.blind + 1) if state.frames else 0.0
         if abs(state.rate) > max_turn(state.frame_ticks):
