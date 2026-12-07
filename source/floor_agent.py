@@ -65,6 +65,7 @@ GOAL_SCORE_MIN = 0.8  # candidates scoring less are dropped
 GOAL_SCORE_SURE = 1.25  # a candidate scoring this much stands on its own  TUNE
 GOAL_SCORE_MARGIN = 0.1  # ... and overrules VGGT's place only when this much better
 GOAL_NEAR_VGGT_M = 0.5  # floor candidates this close to VGGT's goal refine it
+GOAL_REACH_CHECKED = 8  # best floor candidates checked for a route from the spawn
 GOAL_POLISH_BELOW = 0.8  # a goal whose walls agree less with the views' is polished  TUNE
 GOAL_POLISH_GAIN = 0.1  # ... to a pose nearby agreeing at least this much more
 # Corners are cut by a chord driven as arc ticks (FORWARD|LEFT: 0.03 m and 0.06 rad in one
@@ -134,6 +135,7 @@ class FloorAgent(VGGTAgent):
         if self.record_dir is not None:
             # setup runs again after the SDK's pre-flight check: start the record afresh.
             (self.record_dir / "track.jsonl").unlink(missing_ok=True)
+            (self.record_dir / "routes.jsonl").unlink(missing_ok=True)
 
     # -- Agent
 
@@ -149,6 +151,11 @@ class FloorAgent(VGGTAgent):
             self.goal = self._polish_goal(self.goal)
         self.placed_goal = None if self.goal is None else self.goal.copy()
         self.track = fm.TrackState(mosaic=self.floor.mosaic.copy())
+        if self.record_dir is not None:
+            try:
+                self._record_session(info)
+            except (OSError, TypeError, ValueError, AttributeError, cv2.error) as exc:
+                print(f"recording the session failed: {exc}")  # never stop the run
         if self.goal is not None:
             self._replan()
         if self.verbose:
@@ -166,6 +173,14 @@ class FloorAgent(VGGTAgent):
             candidates = []  # the SDK's pre-flight setup passes junk frames
         scored = [(c[0], c[1] + c[3], c[1], c[3]) for c in candidates]
         scored = [c for c in scored if c[1] >= GOAL_SCORE_MIN]
+        # The goal is in the maze and the maze is connected: a place no route reaches from
+        # the spawn is a look-alike off the map (maze 9's mirror image, on a map with a
+        # flipped trajectory, held a run against a wall for 7000 ticks).
+        scored = [c for c in scored[:GOAL_REACH_CHECKED] if self._reachable(c[0])]
+        if vggt_goal is not None and not self._reachable(vggt_goal):
+            if self.verbose:
+                print(f"goal: VGGT's {np.round(vggt_goal, 2).tolist()} is unreachable, dropped")
+            vggt_goal = None
         if self.verbose:
             shown = [(np.round(c[0], 2).tolist(), *np.round(c[1:], 2).tolist()) for c in scored[:5]]
             print(f"floor goal candidates (pose, score, wall, look): {shown}")
@@ -179,6 +194,13 @@ class FloorAgent(VGGTAgent):
         if near and not (sure and top[1] > near[0][1] + GOAL_SCORE_MARGIN):
             return near[0][0]
         return top[0] if sure else vggt_goal
+
+    def _reachable(self, goal: np.ndarray) -> bool:
+        """Whether the floor map has a route from the spawn to ``goal``."""
+        try:
+            return self.floor.grid.plan(np.zeros(3), goal) is not None
+        except (ValueError, IndexError):
+            return False
 
     def _polish_goal(self, goal: np.ndarray) -> np.ndarray:
         """The goal moved to where the map's walls agree with the target views, only when
@@ -396,6 +418,28 @@ class FloorAgent(VGGTAgent):
             self._replan()
             self.queue.append((Action.BACKWARD, 2))
 
+    def _record_session(self, info: SessionInfo) -> None:
+        """The session as setup saw it (``--record-frames``): its info, the four target
+        views, and where the goal was placed (spawn frame)."""
+        camera, limits = info.camera, info.limits
+        record = {
+            "session_id": info.session_id,
+            "challenge": info.challenge,
+            "camera": {
+                "width": camera.width,
+                "height": camera.height,
+                "intrinsic_matrix": np.asarray(camera.intrinsic_matrix).tolist(),
+            },
+            "limits": {k: getattr(limits, k) for k in vars(limits)},
+            "goal_spawn_frame": None if self.goal is None else self.goal.round(4).tolist(),
+        }
+        (self.record_dir / "session.json").write_text(
+            json.dumps(record, indent=1, default=str), encoding="utf-8"
+        )
+        names = ("front", "left", "back", "right")
+        for k, image in enumerate(info.targets):
+            cv2.imwrite(str(self.record_dir / f"target_{k}_{names[k]}.png"), image)
+
     def _record(self, image: np.ndarray, motion: np.ndarray) -> None:
         """Every tracked frame with the motion it was tracked with, for replaying the tracker
         offline (``--record-frames``): the server gives no truth to compare with."""
@@ -426,6 +470,17 @@ class FloorAgent(VGGTAgent):
             if self.verbose:
                 print(f"  route: {planned[1]:.0f} ticks before arcs, {len(self.route)} waypoints")
         self.leg_start = self.here[:2].copy()
+        if self.record_dir is not None:
+            line = {
+                "frame": self.recorded,
+                "cycle": self.cycles,
+                "from": [round(float(v), 4) for v in self.here],
+                "goal": [round(float(v), 4) for v in self.goal],
+                "waypoints": [[round(float(v), 4) for v in w[:2]] for w, _ in self.route],
+                "planned": planned is not None,
+            }
+            with open(self.record_dir / "routes.jsonl", "a", encoding="utf-8") as out:
+                out.write(json.dumps(line) + "\n")
 
     def _cut_corners(self, points: list[np.ndarray]) -> list[tuple[np.ndarray, float]]:
         """Waypoints after ``points[0]`` (the robot), each corner replaced by a chord from A

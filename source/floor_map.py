@@ -308,6 +308,7 @@ MAX_SPIN = 1.2  # rad: collision spins in the recordings are about 0.85 rad
 MIN_SPIN = 0.35  # rad: the smallest heading jump taken for a collision spin (exploration)
 MAX_SWITCH = 2.0  # rad: no heading switch ever goes this far from the expected heading
 MAX_TURN = 0.35  # rad: the most a frame 5 ticks long turns, with noise (see max_turn)
+TURN_ON_TICKS = 2  # frames at most this many ticks apart may carry a turn on (see step)
 LIVE_TURN_SLACK = 0.15  # rad a live frame may turn beyond its command (noise, walls)
 LIVE_HEADING_TRUST = 0.04  # rad a live wall heading may differ from the command's  TUNE
 LIVE_TURN_NOISE = 0.15  # share of a commanded turn the robot may miss by
@@ -761,6 +762,19 @@ def step(state: TrackState, image: np.ndarray, command: tuple[float, float] | No
             v = floor_view(image, predicted)
             k, b = _floor_kernel(state, v, predicted, wrap(predicted - prev[2]), commanded, True)
             options.append((predicted, v, k, b, "command"))
+        if command is None and spin and not state.blind and state.frame_ticks <= TURN_ON_TICKS:
+            # The turn going on, unsnapped: every other option is snapped to this frame's wall
+            # reading, and a misread one leaves the true heading out. Looking diagonally across
+            # an open room at 45 degrees, far walls' row-quantised edges read as camera-aligned
+            # walls (confidence up to 2.2); maze 9's 1-tick trajectory 2 snapped 0.76 rad off
+            # mid-turn and stayed 90 degrees off for 6278 frames. Only for frames a tick or two
+            # apart: 5-tick frames turn 0.3 rad, and carried on, that guess beat real collision
+            # spins (maze 9's 5-tick trajectories 0 and 1 went off).
+            turning = wrap(prev[2] + state.rate)
+            if all(abs(wrap(turning - o[0])) >= 0.05 for o in options):
+                v = floor_view(image, turning)
+                k, b = _floor_kernel(state, v, turning, wrap(turning - prev[2]), commanded, True)
+                options.append((turning, v, k, b, "turning"))
         for centre in centres:
             h = snap_heading(centre, wall_dir)
             if any(abs(wrap(h - o[0])) < 0.05 for o in options):

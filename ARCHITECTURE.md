@@ -165,6 +165,12 @@ walls alone can track the robot in it to about a centimetre, with no learned mod
 - **One peak.** Each frame drops the belief farther than 0.15 m from its peak. A second
   mode a tile (0.2 m) away cannot be told apart while turning in place; over thousands of
   1-tick frames it used to win, shifting a whole trajectory by a tile.
+- **Turning hypothesis.** In 1- and 2-tick recordings (`TURN_ON_TICKS`), a frame that
+  spins without a clear wall reading also tries the heading the turn so far predicts
+  (previous heading plus the trajectory's turn rate). Mid-turn, far walls quantised by the
+  image rows can read as camera-aligned at 45 degrees; maze 9 recorded every tick flipped
+  its heading there and built a map that cut off the goal. On 5-tick recordings the
+  extra option broke two of maze 9's trajectories, so it is off there.
 
 On mazes 7, 8 and 9 (5-tick recordings) and maze 7 recorded every tick, all twelve
 trajectories track to the end, and every challenge trajectory fits its maze (midterm
@@ -204,6 +210,9 @@ and merges the mosaics. Each trajectory's frame spacing is estimated first
   best wrong place scores 0.94-1.24 (maze 9's mirror image). Look is what fixed fa948e96c322:
   its views look down long corridors, VGGT found one wrong anchor, and wall fit alone
   (0.73) was not sure enough to overrule it. Scoring takes about 2 s.
+  Candidates (and VGGT's goal) the map cannot reach from the spawn are dropped first
+  (`_reachable`, the 8 best are checked): a goal behind a mapped wall only makes the
+  robot wander.
 - **Goal polish.** `FloorNav.polish_goal` searches ±0.24 m and ±6 degrees around the goal
   (coarse, then fine) for the pose whose map walls agree best with the four target views'
   wall ranges (share of columns whose ray meets a mapped wall within 8 cm of the view's
@@ -397,4 +406,9 @@ corridor, docking scans that slid it there, and the server's drive yaw. With the
 no-floor and goal polish changes, attempts 116-118 were 10/10 (0.00-0.02 m, SPL 1.00).
 `floor_agent.py --record-frames DIR` saves every tracked frame with the motion it was
 tracked with; replaying them through `floor_map.step` from the cached mosaic reproduces the
-live poses exactly, which is how server-only failures are diagnosed.
+live poses exactly, which is how server-only failures are diagnosed. The same directory gets
+`track.jsonl` (frame, cycle, mode, motion, command, pose), `routes.jsonl` (every route
+planned), `session.json` and the four target views. `practice_report.py` turns one
+recorded attempt into report material: the server's session record (`result.json`), a
+scorecard drawn from it, `trajectory.csv`, `events.log`, the plan and run maps and a clip
+of the approach.

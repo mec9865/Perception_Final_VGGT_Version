@@ -69,6 +69,7 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
 | `source/vggt_map.py` | `TopoMap`: nodes, VGGT odometry and shortcut edges, `line_of_sight`, tick-cost Dijkstra `plan()`; SALAD `Retriever` |
 | `source/vggt_agent.py` | `VGGTAgent`: goal placement in `setup`, then localise / plan / drive / dock in `act` |
 | `source/evaluate.py` | headless local runs with ground-truth scoring |
+| `source/practice_report.py` | one recorded challenge attempt (`--record-frames`) to report material: server record, scorecard, trajectory, events, maps, clip |
 | `source/maze_truth.py` | wall geometry and plots from the simulator's grid (evaluation only, never the agent) |
 | `source/cli.py` | shared flags, `.env`, `--size` (`set_maze_size`), data recording, cache dirs |
 | `source/baseline_agent.py`, `vlad.py`, `keyboard_agent.py`, `my_agent.py` | course-provided; `baseline_agent.py` and `my_agent.py` have the user's uncommitted edits |
