@@ -404,6 +404,13 @@ The development challenge `515b23a3c14a` (31x31, 3 ticks per exploration frame) 
 lost points in 7 of its first 11 runs here (attempts 105-115): a goal 0.12 m along a
 corridor, docking scans that slid it there, and the server's drive yaw. With the drive yaw,
 no-floor and goal polish changes, attempts 116-118 were 10/10 (0.00-0.02 m, SPL 1.00).
+
+Final version (`cf1af1a`), three attempts on each of the five practice maps, same command
+and flags (`--max-steps 4000 --verbose --record-frames`): all 15 were 10/10 with SPL 1.00,
+0.004-0.036 m and 0.3-4.1 degrees from the goal. Small `d86a8f47a756` attempts 27-29
+(414-456 steps), development `515b23a3c14a` 127-129 (630-681), midterm `7334034f4eb3`
+46-48 (640-704), 41x41 `fa948e96c322` 51-53 (601-671), 51x51 `70594c50463a` 34-36
+(583-633). No dropped connections, blocked moves or re-plans in any of them.
 `floor_agent.py --record-frames DIR` saves every tracked frame with the motion it was
 tracked with; replaying them through `floor_map.step` from the cached mosaic reproduces the
 live poses exactly, which is how server-only failures are diagnosed. The same directory gets

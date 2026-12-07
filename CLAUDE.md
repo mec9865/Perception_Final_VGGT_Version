@@ -39,9 +39,15 @@ uv run ruff check . && uv run ruff format --check .         # what CI runs
 - Fix formatting only in files you wrote, by name. Never `ruff format source/` or `.`: the
   user's `baseline_agent.py`, `my_agent.py`, `my_agent_02.py` and `salad.py` keep their own
   style (and `my_agent.py` does not parse).
-- Practice challenges (unlimited attempts, not graded): `fa948e96c322` (41x41, 27 093 frames,
-  like the final) and `7334034f4eb3` (midterm 31x31, 16 061 frames); `515b23a3c14a` is the
-  development challenge. Pass `--challenge <id>` instead of editing `.env`.
+- Practice challenges (unlimited attempts, not graded): `d86a8f47a756` (Small 21x21),
+  `7334034f4eb3` (midterm 31x31, 16 061 frames), `fa948e96c322` (Large 41x41, 27 093 frames,
+  like the final) and `70594c50463a` (ExtraLarge 51x51, 5 trajectories); `515b23a3c14a` is
+  the development challenge. Pass `--challenge <id>` instead of editing `.env`. Commit
+  `cf1af1a` scored 10/10 on all five, three attempts each (ARCHITECTURE.md, Evaluation).
+- Report material for an attempt: run with `--record-frames <Attempt>/run`, saving the output
+  as `<Attempt>/terminal.log`, then `uv run source/practice_report.py <Attempt> --challenge
+  <id> --title <Map> --clip`. The website's attempt page needs a signed-in browser; screenshot
+  it with a separate Chrome profile the user signs in to (never their own profile).
 
 - `--local SEED` runs on the in-process simulator. It costs no attempt and needs no network
   after the first downloads. `--size N` (odd) makes local mazes N x N; the default is 31.
